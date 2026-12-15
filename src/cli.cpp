@@ -1,6 +1,9 @@
 #include "cli.h"
 
+#include "deploykey.h"
 #include "github.h"
+#include "localrepos.h"
+#include "repolist.h"
 #include "utf8.h"
 #include "workspace.h"
 
@@ -12,6 +15,7 @@
 #include <format>
 #include <ostream>
 #include <span>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -21,31 +25,84 @@ namespace {
 constexpr const char* kUsage = R"(gitz - manage a workspace of git repositories
 
 Usage:
-  gitz init [DIR] [options]       Create a gitz workspace in DIR (default: current directory)
-      --owner NAME                  Default GitHub user or organization for this workspace
-      --name NAME                   Workspace name (default: directory name)
-      --repos-dir DIR               Where clones will go, relative to the workspace (default: repos)
-      --api-url URL                 GitHub API URL (default: https://api.github.com)
+  gitz init [DIR] [options]        Create a gitz workspace in DIR (default: current directory)
+      --owner NAME                   Default GitHub user or organization for this workspace
+      --name NAME                    Workspace name (default: directory name)
+      --repos-dir DIR                Where clones go, relative to the workspace (default: repos)
+      --api-url URL                  GitHub API URL (default: https://api.github.com)
 
-  gitz list [ACCOUNT] [options]   List every repository of a GitHub user or organization
-      ACCOUNT                       Defaults to the workspace's --owner
-      --json                        Print JSON instead of a table
-      --no-forks                    Hide forked repositories
-      --no-archived                 Hide archived repositories
-      --save                        Also save the list into the workspace (.gitz/cache/ACCOUNT.json)
-      --no-token                    Ignore GITHUB_TOKEN and call the API anonymously
-      --api-url URL                 GitHub API URL (default: workspace setting or api.github.com)
+  gitz config [KEY [VALUE]]        Show or change a workspace setting
+      keys: name, owner, repos-dir, api-url, affiliation, protocol
+
+  gitz list [ACCOUNT] [options]    List every repository of a GitHub user or organization
+      ACCOUNT                        Defaults to the workspace's owner
+      --json                         Print JSON instead of a table
+      --no-forks, --no-archived      Hide forked / archived repositories
+      --save                         Save the list into the workspace (.gitz/cache/ACCOUNT.json);
+                                     clone, pull and check use it
+      --export FILE                  Also write "public|private URL" lines
+      --affiliation LIST             Your own account only: owner, collaborator, organization_member
+                                     (comma-separated; default: workspace setting, or owner)
+      --per-page N                   Repositories per API request, 1-100 (default: 100)
+      --protocol ssh|https           URLs for --export (default: workspace setting, or ssh)
+      --no-token                     Ignore GITHUB_TOKEN and call the API anonymously
+      --api-url URL                  GitHub API URL (default: workspace setting or api.github.com)
+
+  gitz clone [ACCOUNT] [options]   Clone every listed repository that is not in the folder yet
+      --dry-run                      Only show what would be cloned
+      --protocol ssh|https           Clone URL to use (default: workspace setting, or ssh)
+
+  gitz pull [ACCOUNT] [options]    Run "git pull" in every listed repository that has a folder
+      --all                          Pull every git repository found under the folder instead
+                                     (searches sub-folders; no list needed)
+      --ff-only                      Only fast-forward (never create a merge commit)
+
+  gitz check [ACCOUNT] [options]   Compare the list with the folder: MISSING, NOT_A_GIT_REPO,
+                                   NO_REMOTE, REMOTE_MISMATCH, and EXTRA local repositories
+      --strict                       Exit with 1 when anything is not OK
+
+    Options for clone, pull and check:
+      --from FILE                    Repository list file instead of the saved list or GitHub:
+                                     a gitz list (JSON) or lines of "URL" / "public|private URL"
+      --refresh                      Fetch the list from GitHub again (and save it in the workspace)
+      --dir DIR                      Folder with the clones (default: the workspace's repos folder)
+      --report FILE                  Where pull and check write their report
+                                     (default: .gitz/reports/pull.txt or check.txt in the workspace)
+      --no-report                    Do not write a report file
+      --no-forks, --no-archived, --no-token, --api-url URL   As for list
+
+  gitz local [options]             List the folders in the repos folder
+      --long                         Also show whether each is a git repository, and its origin
+      --dir DIR                      Folder to list (default: the workspace's repos folder)
+      --output FILE                  Also write the names to FILE, one per line
+
+  gitz deploy-key [OWNER/]REPO [options]
+                                   Give this computer SSH access to one repository: make a key,
+                                   add it to the repository as a deploy key, set up ~/.ssh
+      --write                        Allow pushing (default: read-only)
+      --title TEXT                   Key title on GitHub (default: gitz@COMPUTER)
+      --key FILE                     Private key file (default: ~/.ssh/gitz-deploy-OWNER-REPO)
+      --type ed25519|rsa             Key type for a new key (default: ed25519)
+      --host-alias NAME              Host name in ~/.ssh/config (default: github.com-OWNER-REPO)
+      --ssh-config FILE              ssh config to update (default: ~/.ssh/config)
+      --known-hosts FILE             known_hosts to update (default: ~/.ssh/known_hosts)
+      --no-ssh-config                Do not change the ssh config or known_hosts
+      --dry-run                      Only show what would be done
+      --api-url URL                  GitHub API URL (default: workspace setting or api.github.com)
 
 Global options:
-  -C DIR                          Run as if gitz was started in DIR
-  -h, --help                      Show this help
-  --version                       Show the version
+  -C DIR                           Run as if gitz was started in DIR
+  -h, --help                       Show this help
+  --version                        Show the version
 
 Which workspace: gitz uses the workspace that contains the current folder (or -C DIR).
 When there is none, it uses the folder in GITZ_WORKSPACE, if that variable is set.
 
-Token (optional): set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN (first one found wins).
-Without a token only public repositories are listed, at most 60 API requests per hour.
+Token (optional for list/clone/pull/check, needed for deploy-key): set GITZ_GITHUB_TOKEN,
+GITHUB_TOKEN or GH_TOKEN (first one found wins). Without a token only public repositories
+are listed, at most 60 API requests per hour.
+
+Exit codes: 0 done, 1 failed (for clone and pull: at least one repository failed), 2 bad usage.
 )";
 
 struct UsageError {
@@ -256,6 +313,116 @@ locateWorkspace(const Environment& env, const fs::path& cwd, bool dashC) {
     return there;
 }
 
+// Explains that there is no account and no workspace, and points at a
+// workspace in a sub-folder if there is one (a common slip right after
+// "gitz init <folder>").
+int noAccount(const fs::path& cwd, const std::string& command, std::ostream& err) {
+    err << "gitz: no account given, and " << pathToUtf8(cwd)
+        << " is not inside a gitz workspace (looked here and in parent folders).\n";
+    const auto children = findChildWorkspaces(cwd);
+    if (!children.empty()) {
+        err << (children.size() == 1 ? "A workspace is in a sub-folder:\n"
+                                     : "Workspaces are in these sub-folders:\n");
+        for (const auto& c : children) {
+            const std::string name = pathToUtf8(c.filename());
+            const std::string quoted = name.find(' ') == std::string::npos ? name : "\"" + name + "\"";
+            err << "  gitz -C " << quoted << " " << command << "      (or: cd " << quoted << ", then gitz "
+                << command << ")\n";
+        }
+    }
+    err << "Or name an account: gitz " << command << " <github-account>\n";
+    err << "Or set GITZ_WORKSPACE to the workspace folder.\n";
+    return kExitUsage;
+}
+
+// Options shared by the commands that call GitHub.
+struct GitHubOptions {
+    bool noToken = false;
+    std::optional<std::string> apiUrl;
+    std::optional<std::string> affiliation;
+    std::optional<std::string> perPage;
+};
+
+std::expected<GitHubOptions, UsageError> readGitHubOptions(Args& a, bool listOptions) {
+    GitHubOptions o;
+    o.noToken = a.flag("--no-token");
+    auto api = a.option("--api-url");
+    if (!api) return std::unexpected(api.error());
+    o.apiUrl = *api;
+    if (listOptions) {
+        auto aff = a.option("--affiliation");
+        if (!aff) return std::unexpected(aff.error());
+        o.affiliation = *aff;
+        auto pp = a.option("--per-page");
+        if (!pp) return std::unexpected(pp.error());
+        o.perPage = *pp;
+    }
+    return o;
+}
+
+std::string apiUrlFor(const std::optional<Workspace>& ws, const GitHubOptions& o) {
+    if (o.apiUrl) return *o.apiUrl;
+    return ws ? ws->config.githubApiUrl : kDefaultApiUrl;
+}
+
+struct Fetched {
+    RepoList list;
+    TokenInfo token;
+    bool affiliationIgnored = false;  // --affiliation given for an account that is not yours
+};
+
+std::expected<Fetched, std::string> fetchFromGitHub(const Environment& env, const std::optional<Workspace>& ws,
+                                                    const std::string& account, const GitHubOptions& o) {
+    ListOptions lo;
+    if (ws) lo.affiliation = ws->config.affiliation;
+    if (o.affiliation) lo.affiliation = *o.affiliation;
+    if (o.perPage) {
+        try {
+            std::size_t used = 0;
+            lo.perPage = std::stoi(*o.perPage, &used);
+            if (used != o.perPage->size()) throw std::invalid_argument("x");
+        } catch (...) {
+            return std::unexpected("--per-page must be a number from 1 to 100");
+        }
+    }
+    Fetched f;
+    f.token = o.noToken ? TokenInfo{} : findToken(env);
+    auto http = env.makeHttp();
+    GitHubClient github(*http, apiUrlFor(ws, o), f.token.token);
+    auto list = github.listRepos(account, lo);
+    if (!list) return std::unexpected(list.error());
+    f.list = std::move(*list);
+    f.affiliationIgnored = o.affiliation && !f.list.isSelf && normalizeAffiliation(*o.affiliation).value_or("") != "owner";
+    return f;
+}
+
+fs::path cacheFile(const Workspace& ws, const std::string& login) {
+    return ws.cacheDir() / utf8ToPath(toLower(login) + ".json");
+}
+
+std::expected<fs::path, std::string> saveCache(const Workspace& ws, const RepoList& list,
+                                               const std::vector<Repo>& repos) {
+    nlohmann::json doc = {
+        {"account", list.login},
+        {"account_type", list.type == AccountType::Organization ? "Organization" : "User"},
+        {"fetched_at", nowUtcIso8601()},
+        {"includes_private", list.isSelf || (list.authenticated && list.type == AccountType::Organization)},
+        {"repos", nlohmann::json::parse(reposToJson(repos))},
+    };
+    std::error_code ec;
+    fs::create_directories(ws.cacheDir(), ec);
+    const fs::path file = cacheFile(ws, list.login);
+    if (auto saved = writeFileAtomic(file, doc.dump(2) + "\n"); !saved) return std::unexpected(saved.error());
+    return file;
+}
+
+std::expected<CloneProtocol, UsageError> protocolFor(const std::optional<Workspace>& ws,
+                                                     const std::optional<std::string>& option) {
+    const std::string text = option ? *option : (ws ? ws->config.cloneProtocol : "ssh");
+    if (auto p = parseProtocol(text)) return *p;
+    return std::unexpected(UsageError{"protocol must be ssh or https (got '" + text + "')"});
+}
+
 int cmdList(std::span<const std::string> rest, const Environment& env, const fs::path& cwd,
             bool dashC, std::ostream& out, std::ostream& err) {
     Args a(rest);
@@ -263,15 +430,23 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     const bool noForks = a.flag("--no-forks");
     const bool noArchived = a.flag("--no-archived");
     const bool save = a.flag("--save");
-    const bool noToken = a.flag("--no-token");
-    auto apiOpt = a.option("--api-url");
-    if (!apiOpt) return usage(err, apiOpt.error().message);
+    auto gh = readGitHubOptions(a, true);
+    if (!gh) return usage(err, gh.error().message);
+    auto exportOpt = a.option("--export");
+    if (!exportOpt) return usage(err, exportOpt.error().message);
+    auto protocolOpt = a.option("--protocol");
+    if (!protocolOpt) return usage(err, protocolOpt.error().message);
     auto pos = a.positionals(1);
     if (!pos) return usage(err, pos.error().message);
+    if (gh->affiliation) {
+        if (auto n = normalizeAffiliation(*gh->affiliation); !n) return usage(err, n.error());
+    }
 
     auto found = locateWorkspace(env, cwd, dashC);
     if (!found) return fail(err, found.error());
     const std::optional<Workspace>& ws = *found;
+    auto protocol = protocolFor(ws, *protocolOpt);
+    if (!protocol) return usage(err, protocol.error().message);
 
     std::string account = pos->empty() ? std::string{} : pos->front();
     if (account.empty() && ws) account = ws->config.defaultOwner;
@@ -279,87 +454,68 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
         return usage(err, "no account given and the workspace at " + pathToUtf8(ws->root) +
                               " has no default owner (gitz list <github-account>)");
     }
-    if (account.empty()) {
-        // Not inside a workspace. Say where we looked, and point at a
-        // workspace in a sub-folder if there is one (a common slip right
-        // after "gitz init <folder>").
-        err << "gitz: no account given, and " << pathToUtf8(cwd)
-            << " is not inside a gitz workspace (looked here and in parent folders).\n";
-        const auto children = findChildWorkspaces(cwd);
-        if (!children.empty()) {
-            err << (children.size() == 1 ? "A workspace is in a sub-folder:\n"
-                                         : "Workspaces are in these sub-folders:\n");
-            for (const auto& c : children) {
-                const std::string name = pathToUtf8(c.filename());
-                const std::string quoted =
-                    name.find(' ') == std::string::npos ? name : "\"" + name + "\"";
-                err << "  gitz -C " << quoted << " list      (or: cd " << quoted
-                    << ", then gitz list)\n";
-            }
-        }
-        err << "Or name an account: gitz list <github-account>\n";
-        err << "Or set GITZ_WORKSPACE to the workspace folder.\n";
-        return kExitUsage;
-    }
+    if (account.empty()) return noAccount(cwd, "list", err);
     if (save && !ws) {
         return fail(err, "--save needs a gitz workspace; run 'gitz init' first or use -C <workspace>");
     }
 
-    std::string apiUrl = kDefaultApiUrl;
-    if (ws) apiUrl = ws->config.githubApiUrl;
-    if (*apiOpt) apiUrl = **apiOpt;
-
-    const TokenInfo token = noToken ? TokenInfo{} : findToken(env);
-    auto http = env.makeHttp();
-    GitHubClient github(*http, apiUrl, token.token);
-
-    auto list = github.listRepos(account);
-    if (!list) return fail(err, list.error());
+    auto fetched = fetchFromGitHub(env, ws, account, *gh);
+    if (!fetched) return fail(err, fetched.error());
+    const RepoList& list = fetched->list;
+    const TokenInfo& token = fetched->token;
+    if (fetched->affiliationIgnored) {
+        err << "gitz: note: --affiliation only applies to your own account with a token; ignored for "
+            << list.login << "\n";
+    }
 
     std::vector<const Repo*> shown;
-    for (const Repo& r : list->repos) {
+    std::vector<Repo> shownCopy;
+    for (const Repo& r : list.repos) {
         if (noForks && r.fork) continue;
         if (noArchived && r.archived) continue;
         shown.push_back(&r);
+        shownCopy.push_back(r);
     }
 
+    // Keep stdout clean for --json; report files on stderr in that case.
+    std::ostream& note = asJson ? err : out;
+    bool wroteNote = false;
     if (save) {
-        std::vector<Repo> copy;
-        for (const Repo* r : shown) copy.push_back(*r);
-        nlohmann::json doc = {
-            {"account", list->login},
-            {"account_type", list->type == AccountType::Organization ? "Organization" : "User"},
-            {"fetched_at", nowUtcIso8601()},
-            {"includes_private", list->isSelf || (list->authenticated && list->type == AccountType::Organization)},
-            {"repos", nlohmann::json::parse(reposToJson(copy))},
-        };
-        std::error_code ec;
-        fs::create_directories(ws->cacheDir(), ec);
-        const fs::path file = ws->cacheDir() / utf8ToPath(toLower(list->login) + ".json");
-        if (auto saved = writeFileAtomic(file, doc.dump(2) + "\n"); !saved) return fail(err, saved.error());
-        // Keep stdout clean for --json; report on stderr in that case.
-        (asJson ? err : out) << "Saved " << copy.size() << " repositories to " << pathToUtf8(file) << "\n";
-        if (!asJson) out << "\n";
+        auto file = saveCache(*ws, list, shownCopy);
+        if (!file) return fail(err, file.error());
+        note << "Saved " << shownCopy.size() << " repositories to " << pathToUtf8(*file) << "\n";
+        wroteNote = true;
     }
+    if (*exportOpt) {
+        const fs::path file = (cwd / utf8ToPath(**exportOpt)).lexically_normal();
+        if (auto w = writeFileAtomic(file, repoListToText(shownCopy, *protocol)); !w) return fail(err, w.error());
+        note << "Exported " << shownCopy.size() << " " << protocolName(*protocol) << " URLs to "
+             << pathToUtf8(file) << "\n";
+        wroteNote = true;
+    }
+    if (wroteNote && !asJson) out << "\n";
 
     if (asJson) {
-        std::vector<Repo> copy;
-        for (const Repo* r : shown) copy.push_back(*r);
-        out << reposToJson(copy) << "\n";
+        out << reposToJson(shownCopy) << "\n";
         return kExitOk;
     }
 
-    const char* kind = list->type == AccountType::Organization ? "organization" : "user";
+    const char* kind = list.type == AccountType::Organization ? "organization" : "user";
     std::string access;
-    if (!list->authenticated) access = "no token, public repositories only";
-    else if (list->isSelf) access = "token from " + token.source + ", your own account, includes private";
-    else if (list->type == AccountType::Organization)
+    if (!list.authenticated) access = "no token, public repositories only";
+    else if (list.isSelf) {
+        const std::string aff = gh->affiliation ? normalizeAffiliation(*gh->affiliation).value_or("owner")
+                                                : (ws ? normalizeAffiliation(ws->config.affiliation).value_or("owner")
+                                                      : "owner");
+        access = "token from " + token.source + ", your own account, includes private";
+        if (aff != "owner") access += ", affiliation " + aff;
+    } else if (list.type == AccountType::Organization)
         access = "token from " + token.source + ", includes private repositories you can see";
     else access = "token from " + token.source + ", another user's account, public repositories only";
 
-    out << std::format("GitHub {} {} ({})\n\n", kind, list->login, access);
+    out << std::format("GitHub {} {} ({})\n\n", kind, list.login, access);
     if (shown.empty()) {
-        out << "No repositories" << (list->repos.empty() ? "." : " match the filters.") << "\n";
+        out << "No repositories" << (list.repos.empty() ? "." : " match the filters.") << "\n";
     } else {
         printTable(shown, out);
     }
@@ -372,12 +528,562 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     }
     out << std::format("\n{} repositories: {} public, {} private, {} forks, {} archived", shown.size(), pub,
                        priv, forks, archived);
-    if (shown.size() != list->repos.size()) {
-        out << std::format(" ({} hidden by filters)", list->repos.size() - shown.size());
+    if (shown.size() != list.repos.size()) {
+        out << std::format(" ({} hidden by filters)", list.repos.size() - shown.size());
     }
     out << "\n";
-    if (!list->rateLimitRemaining.empty()) {
-        out << "GitHub API requests left this hour: " << list->rateLimitRemaining << "\n";
+    if (!list.rateLimitRemaining.empty()) {
+        out << "GitHub API requests left this hour: " << list.rateLimitRemaining << "\n";
+    }
+    return kExitOk;
+}
+
+// --------------------------------------------------------- clone/pull/check ---
+
+struct ListSource {
+    std::vector<Repo> repos;
+    std::string description;  // for the report header
+    std::string kind;         // "saved list", "list file", ...
+};
+
+struct SyncCommon {
+    std::optional<std::string> from;
+    bool refresh = false;
+    bool noForks = false;
+    bool noArchived = false;
+    std::optional<std::string> dir;
+    std::optional<std::string> report;
+    bool noReport = false;
+    GitHubOptions gh;
+    std::vector<std::string> positionals;
+};
+
+std::expected<SyncCommon, UsageError> readSyncCommon(Args& a, bool withReport) {
+    SyncCommon c;
+    c.refresh = a.flag("--refresh");
+    c.noForks = a.flag("--no-forks");
+    c.noArchived = a.flag("--no-archived");
+    for (auto [name, target] : {std::pair{"--from", &c.from}, std::pair{"--dir", &c.dir}}) {
+        auto v = a.option(name);
+        if (!v) return std::unexpected(v.error());
+        *target = *v;
+    }
+    if (withReport) {
+        c.noReport = a.flag("--no-report");
+        auto v = a.option("--report");
+        if (!v) return std::unexpected(v.error());
+        c.report = *v;
+        if (c.noReport && c.report) return std::unexpected(UsageError{"use either --report or --no-report"});
+    }
+    auto gh = readGitHubOptions(a, false);
+    if (!gh) return std::unexpected(gh.error());
+    c.gh = *gh;
+    return c;
+}
+
+// Where the repository list comes from, in this order: --from FILE; the
+// list saved in the workspace (unless --refresh); GitHub (saved into the
+// workspace when there is one, so the next command does not need the API).
+std::expected<ListSource, int> loadSource(const SyncCommon& c, const Environment& env, const fs::path& cwd,
+                                          const std::optional<Workspace>& ws, const std::string& command,
+                                          std::ostream& err) {
+    ListSource src;
+    std::vector<Repo> repos;
+    const std::string account = c.positionals.empty() ? std::string{} : c.positionals.front();
+    if (c.from) {
+        if (!account.empty()) return std::unexpected(usage(err, "give either an account or --from, not both"));
+        if (c.refresh) return std::unexpected(usage(err, "--refresh fetches from GitHub; it does not go with --from"));
+        const fs::path file = (cwd / utf8ToPath(*c.from)).lexically_normal();
+        auto loaded = loadRepoList(file);
+        if (!loaded) return std::unexpected(fail(err, loaded.error()));
+        for (const auto& w : loaded->warnings) err << "gitz: warning: " << pathToUtf8(file) << ": " << w << "\n";
+        repos = std::move(loaded->repos);
+        src.description = pathToUtf8(file);
+        src.kind = "list file";
+    } else {
+        std::string who = account;
+        if (who.empty() && ws) who = ws->config.defaultOwner;
+        if (who.empty() && ws) {
+            return std::unexpected(usage(err, "no account given and the workspace at " + pathToUtf8(ws->root) +
+                                                  " has no default owner (gitz " + command +
+                                                  " <github-account>, or --from FILE)"));
+        }
+        if (who.empty()) return std::unexpected(noAccount(cwd, command, err));
+        if (!isValidLogin(who)) {
+            return std::unexpected(usage(err, "'" + who + "' is not a valid GitHub user or organization name"));
+        }
+
+        const fs::path cached = ws ? cacheFile(*ws, who) : fs::path{};
+        std::error_code ec;
+        if (ws && !c.refresh && fs::is_regular_file(cached, ec)) {
+            auto loaded = loadRepoList(cached);
+            if (!loaded) return std::unexpected(fail(err, loaded.error() + " (run with --refresh to fetch it again)"));
+            repos = std::move(loaded->repos);
+            src.description = pathToUtf8(cached);
+            src.kind = "saved list";
+        } else {
+            auto fetched = fetchFromGitHub(env, ws, who, c.gh);
+            if (!fetched) return std::unexpected(fail(err, fetched.error()));
+            repos = fetched->list.repos;
+            src.description = "GitHub " + fetched->list.login;
+            src.kind = "fetched " + nowUtcIso8601();
+            if (ws) {
+                auto file = saveCache(*ws, fetched->list, repos);
+                if (!file) return std::unexpected(fail(err, file.error()));
+                src.description = pathToUtf8(*file);
+                src.kind = "just fetched from GitHub";
+            }
+        }
+    }
+    const std::size_t before = repos.size();
+    for (Repo& r : repos) {
+        if ((c.noForks && r.fork) || (c.noArchived && r.archived)) continue;
+        src.repos.push_back(std::move(r));
+    }
+    src.description += std::format(" ({}, {} entries", src.kind, src.repos.size());
+    if (src.repos.size() != before) src.description += std::format(", {} hidden by filters", before - src.repos.size());
+    src.description += ")";
+    return src;
+}
+
+std::expected<fs::path, int> targetDir(const SyncCommon& c, const fs::path& cwd, const std::optional<Workspace>& ws,
+                                       std::ostream& err) {
+    if (c.dir) return (cwd / utf8ToPath(*c.dir)).lexically_normal();
+    if (ws) return ws->reposPath();
+    return std::unexpected(usage(err, "no folder for the clones: run inside a gitz workspace, or give --dir DIR"));
+}
+
+// Writes the report file (when there is one) and says where.
+int writeReport(const SyncCommon& c, const fs::path& cwd, const std::optional<Workspace>& ws,
+                const std::string& defaultName, const std::string& text, std::ostream& out, std::ostream& err) {
+    if (c.noReport) return kExitOk;
+    fs::path file;
+    if (c.report) file = (cwd / utf8ToPath(*c.report)).lexically_normal();
+    else if (ws) file = ws->reportsDir() / defaultName;
+    else return kExitOk;
+    std::error_code ec;
+    if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
+    if (auto w = writeFileAtomic(file, text); !w) return fail(err, w.error());
+    out << "Report saved to " << pathToUtf8(file) << "\n";
+    return kExitOk;
+}
+
+std::size_t countStatus(const std::vector<RepoResult>& rows, const std::string& status) {
+    return static_cast<std::size_t>(std::ranges::count(rows, status, &RepoResult::status));
+}
+
+int cmdClone(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+             std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    const bool dryRun = a.flag("--dry-run");
+    auto protocolOpt = a.option("--protocol");
+    if (!protocolOpt) return usage(err, protocolOpt.error().message);
+    auto common = readSyncCommon(a, false);
+    if (!common) return usage(err, common.error().message);
+    auto pos = a.positionals(1);
+    if (!pos) return usage(err, pos.error().message);
+    common->positionals = *pos;
+
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    const auto& ws = *found;
+    auto protocol = protocolFor(ws, *protocolOpt);
+    if (!protocol) return usage(err, protocol.error().message);
+    auto dir = targetDir(*common, cwd, ws, err);
+    if (!dir) return dir.error();
+    auto src = loadSource(*common, env, cwd, ws, "clone", err);
+    if (!src) return src.error();
+
+    out << (dryRun ? "Dry run: nothing is cloned.\n" : "") << "Source list: " << src->description << "\n"
+        << "Target folder: " << pathToUtf8(*dir) << "\n\n";
+    auto runner = env.makeRunner();
+    std::size_t nameWidth = 0;
+    for (const Repo& r : src->repos) nameWidth = std::max(nameWidth, r.name.size());
+    auto rows = cloneRepos(src->repos, {*dir, *protocol, dryRun}, *runner, [&](const RepoResult& row) {
+        if (row.status == "CLONING") {
+            out << "Cloning " << row.name << " ..." << std::endl;
+        } else {
+            out << formatRow(row, 11, nameWidth) << std::endl;
+        }
+    });
+    if (!rows) return fail(err, rows.error());
+
+    const auto cloned = countStatus(*rows, "CLONED"), would = countStatus(*rows, "WOULD_CLONE"),
+               failed = countStatus(*rows, "FAILED"), exists = countStatus(*rows, "EXISTS"),
+               skipped = countStatus(*rows, "SKIPPED");
+    out << "\n";
+    if (dryRun) {
+        out << std::format("{} of {} repositories would be cloned ({} already present", would, rows->size(), exists);
+    } else {
+        out << std::format("Cloned {} repositories, {} failed ({} already present", cloned, failed, exists);
+    }
+    out << (skipped ? std::format(", {} skipped).\n", skipped) : ").\n");
+    return failed ? kExitError : kExitOk;
+}
+
+int cmdPull(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+            std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    const bool all = a.flag("--all");
+    const bool ffOnly = a.flag("--ff-only");
+    auto common = readSyncCommon(a, true);
+    if (!common) return usage(err, common.error().message);
+    auto pos = a.positionals(1);
+    if (!pos) return usage(err, pos.error().message);
+    common->positionals = *pos;
+    if (all && (common->from || !pos->empty() || common->refresh || common->noForks || common->noArchived)) {
+        return usage(err, "--all pulls every repository found in the folder; it takes no account, --from, "
+                          "--refresh or filters");
+    }
+
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    const auto& ws = *found;
+    auto dir = targetDir(*common, cwd, ws, err);
+    if (!dir) return dir.error();
+    std::error_code ec;
+    if (!fs::is_directory(*dir, ec)) return fail(err, "folder not found: " + pathToUtf8(*dir));
+
+    ReportInfo info{"GitHub Pull Report", {}};
+    std::expected<std::vector<RepoResult>, std::string> rows;
+    auto runner = env.makeRunner();
+    auto progress = [&](const RepoResult& row) {
+        if (row.status == "PULLING") out << "Pulling " << row.name << " ..." << std::endl;
+        else out << formatRow(row, 14, 0) << std::endl;
+    };
+    if (all) {
+        info.header.push_back({"Source list", "every git repository under the folder (--all)"});
+        info.header.push_back({"Target directory", pathToUtf8(*dir)});
+        rows = pullAllUnder(*dir, ffOnly, *runner, progress);
+    } else {
+        auto src = loadSource(*common, env, cwd, ws, "pull", err);
+        if (!src) return src.error();
+        info.header.push_back({"Source list", src->description});
+        info.header.push_back({"Target directory", pathToUtf8(*dir)});
+        rows = pullRepos(src->repos, *dir, ffOnly, *runner, progress);
+    }
+    if (!rows) return fail(err, rows.error());
+
+    const std::string report = formatReport(info, *rows);
+    out << "\n" << summaryLine(*rows) << "\n";
+    if (int rc = writeReport(*common, cwd, ws, "pull.txt", report, out, err); rc != kExitOk) return rc;
+    return countStatus(*rows, "FAILED") ? kExitError : kExitOk;
+}
+
+int cmdCheck(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+             std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    const bool strict = a.flag("--strict");
+    auto common = readSyncCommon(a, true);
+    if (!common) return usage(err, common.error().message);
+    auto pos = a.positionals(1);
+    if (!pos) return usage(err, pos.error().message);
+    common->positionals = *pos;
+
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    const auto& ws = *found;
+    auto dir = targetDir(*common, cwd, ws, err);
+    if (!dir) return dir.error();
+    auto src = loadSource(*common, env, cwd, ws, "check", err);
+    if (!src) return src.error();
+
+    auto runner = env.makeRunner();
+    auto result = checkRepos(src->repos, *dir, *runner);
+    if (!result) return fail(err, result.error());
+
+    ReportInfo info{"GitHub Clone Integrity Report",
+                    {{"Source list", src->description}, {"Scanned directory", pathToUtf8(*dir)}}};
+    const std::string report = formatReport(info, result->rows, result->extras);
+    out << report;
+    if (int rc = writeReport(*common, cwd, ws, "check.txt", report, out, err); rc != kExitOk) return rc;
+    const bool allOk = result->extras.empty() &&
+                       std::ranges::all_of(result->rows, [](const RepoResult& r) { return r.status == "OK"; });
+    return strict && !allOk ? kExitError : kExitOk;
+}
+
+// ---------------------------------------------------------------- local ---
+
+int cmdLocal(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+             std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    const bool longFormat = a.flag("--long");
+    auto dirOpt = a.option("--dir");
+    if (!dirOpt) return usage(err, dirOpt.error().message);
+    auto outputOpt = a.option("--output");
+    if (!outputOpt) return usage(err, outputOpt.error().message);
+    auto pos = a.positionals(0);
+    if (!pos) return usage(err, pos.error().message);
+
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    SyncCommon c;
+    c.dir = *dirOpt;
+    auto dir = targetDir(c, cwd, *found, err);
+    if (!dir) return dir.error();
+    std::error_code ec;
+    if (!fs::is_directory(*dir, ec)) return fail(err, "folder not found: " + pathToUtf8(*dir));
+
+    const auto folders = listLocalFolders(*dir);
+    std::string names;
+    for (const auto& f : folders) names += f.name + "\n";
+    if (longFormat) {
+        auto runner = env.makeRunner();
+        std::size_t width = 4;
+        for (const auto& f : folders) width = std::max(width, f.name.size());
+        out << std::format("{:<{}}  {:<3}  {}\n", "NAME", width, "GIT", "ORIGIN");
+        for (const auto& f : folders) {
+            std::string origin = "-";
+            if (f.git) {
+                auto url = originUrl(*dir / utf8ToPath(f.name), *runner);
+                if (!url) return fail(err, url.error());
+                origin = url->empty() ? "(no origin)" : *url;
+            }
+            out << std::format("{:<{}}  {:<3}  {}\n", f.name, width, f.git ? "yes" : "no", origin);
+        }
+    } else {
+        out << names;
+    }
+    const auto gitCount = std::ranges::count(folders, true, &LocalFolder::git);
+    err << std::format("{} folders in {} ({} git repositories)\n", folders.size(), pathToUtf8(*dir), gitCount);
+    if (*outputOpt) {
+        const fs::path file = (cwd / utf8ToPath(**outputOpt)).lexically_normal();
+        if (auto w = writeFileAtomic(file, names); !w) return fail(err, w.error());
+        err << "Saved the names to " << pathToUtf8(file) << "\n";
+    }
+    return kExitOk;
+}
+
+// --------------------------------------------------------------- config ---
+
+int cmdConfig(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+              std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    auto pos = a.positionals(2);
+    if (!pos) return usage(err, pos.error().message);
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    if (!*found) return fail(err, pathToUtf8(cwd) + " is not inside a gitz workspace; run 'gitz init' first");
+    Workspace ws = **found;
+    WorkspaceConfig& c = ws.config;
+
+    struct Key {
+        const char* name;
+        std::string* value;
+    };
+    const std::array<Key, 6> keys{{{"name", &c.name},
+                                   {"owner", &c.defaultOwner},
+                                   {"repos-dir", &c.reposDir},
+                                   {"api-url", &c.githubApiUrl},
+                                   {"affiliation", &c.affiliation},
+                                   {"protocol", &c.cloneProtocol}}};
+    if (pos->empty()) {
+        out << "Workspace: " << pathToUtf8(ws.root) << "\n";
+        for (const auto& k : keys) out << std::format("  {:<12} {}\n", k.name, k.value->empty() ? "(not set)" : *k.value);
+        return kExitOk;
+    }
+    const std::string key = (*pos)[0];
+    auto it = std::ranges::find_if(keys, [&](const Key& k) { return key == k.name; });
+    if (it == keys.end()) {
+        return usage(err, "unknown setting '" + key + "' (name, owner, repos-dir, api-url, affiliation, protocol)");
+    }
+    if (pos->size() == 1) {
+        out << *it->value << "\n";
+        return kExitOk;
+    }
+    std::string value = (*pos)[1];
+    if (key == "owner" && !value.empty() && !isValidLogin(value)) {
+        return usage(err, "'" + value + "' is not a valid GitHub user or organization name");
+    }
+    if (key == "api-url" && !value.starts_with("https://") && !value.starts_with("http://")) {
+        return usage(err, "api-url must start with https:// or http://");
+    }
+    if (key == "affiliation") {
+        auto n = normalizeAffiliation(value);
+        if (!n) return usage(err, n.error());
+        value = *n;
+    }
+    if (key == "protocol") {
+        auto p = parseProtocol(value);
+        if (!p) return usage(err, "protocol must be ssh or https");
+        value = protocolName(*p);
+    }
+    if ((key == "name" || key == "repos-dir") && value.empty()) return usage(err, key + " cannot be empty");
+    *it->value = value;
+    if (auto saved = saveConfig(ws.configPath(), c); !saved) return fail(err, saved.error());
+    out << key << " = " << value << "\n";
+    return kExitOk;
+}
+
+// ----------------------------------------------------------- deploy-key ---
+
+// "ssh-ed25519 AAAA... comment" -> "ssh-ed25519 AAAA..."
+std::string keyBody(const std::string& key) {
+    std::istringstream in(key);
+    std::string type, body;
+    in >> type >> body;
+    return type + " " + body;
+}
+
+std::string homeDir(const Environment& env) {
+    for (const char* var : {"HOME", "USERPROFILE"}) {
+        if (auto v = env.getenv(var); v && !v->empty()) return *v;
+    }
+    return {};
+}
+
+int cmdDeployKey(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+                 std::ostream& out, std::ostream& err) {
+    Args a(rest);
+    const bool write = a.flag("--write");
+    const bool dryRun = a.flag("--dry-run");
+    const bool noSshConfig = a.flag("--no-ssh-config");
+    std::optional<std::string> title, key, type, alias, sshConfig, knownHosts, apiUrl;
+    for (auto [name, target] : {std::pair{"--title", &title}, std::pair{"--key", &key}, std::pair{"--type", &type},
+                                std::pair{"--host-alias", &alias}, std::pair{"--ssh-config", &sshConfig},
+                                std::pair{"--known-hosts", &knownHosts}, std::pair{"--api-url", &apiUrl}}) {
+        auto v = a.option(name);
+        if (!v) return usage(err, v.error().message);
+        *target = *v;
+    }
+    auto pos = a.positionals(1);
+    if (!pos) return usage(err, pos.error().message);
+    if (pos->empty()) return usage(err, "deploy-key needs a repository: gitz deploy-key OWNER/REPO");
+    if (noSshConfig && (sshConfig || knownHosts || alias)) {
+        return usage(err, "--no-ssh-config does not go with --ssh-config, --known-hosts or --host-alias");
+    }
+
+    auto found = locateWorkspace(env, cwd, dashC);
+    if (!found) return fail(err, found.error());
+    const auto& ws = *found;
+
+    std::string owner, repo = pos->front();
+    if (auto slash = repo.find('/'); slash != std::string::npos) {
+        owner = repo.substr(0, slash);
+        repo = repo.substr(slash + 1);
+    } else if (ws) {
+        owner = ws->config.defaultOwner;
+    }
+    if (owner.empty()) return usage(err, "give the repository as OWNER/REPO (no workspace owner to use)");
+    if (!isValidLogin(owner)) return usage(err, "'" + owner + "' is not a valid GitHub user or organization name");
+    if (!isSafeFolderName(repo)) return usage(err, "'" + repo + "' is not a valid repository name");
+    const std::string keyType = type.value_or("ed25519");
+    if (keyType != "ed25519" && keyType != "rsa") return usage(err, "--type must be ed25519 or rsa");
+
+    const std::string api = apiUrl ? *apiUrl : (ws ? ws->config.githubApiUrl : kDefaultApiUrl);
+    const std::string sshHost = webHostFromApiUrl(api);
+    const std::string hostAlias = alias.value_or(sshHost + "-" + owner + "-" + repo);
+    if (hostAlias.find_first_of(" \t\r\n#\"") != std::string::npos) return usage(err, "--host-alias cannot contain spaces, quotes or #");
+    const std::string home = homeDir(env);
+    if (home.empty() && (!key || (!noSshConfig && (!sshConfig || !knownHosts)))) {
+        return fail(err, "cannot find your home folder (HOME / USERPROFILE); give --key, --ssh-config and --known-hosts");
+    }
+    const fs::path sshDir = utf8ToPath(home) / ".ssh";
+    const fs::path keyFile = key ? (cwd / utf8ToPath(*key)).lexically_normal() : sshDir / utf8ToPath("gitz-deploy-" + owner + "-" + repo);
+    const fs::path configFile = sshConfig ? (cwd / utf8ToPath(*sshConfig)).lexically_normal() : sshDir / "config";
+    const fs::path knownFile = knownHosts ? (cwd / utf8ToPath(*knownHosts)).lexically_normal() : sshDir / "known_hosts";
+    const std::string keyTitle = title.value_or("gitz@" + (env.hostname.empty() ? std::string("computer") : env.hostname));
+    const bool readOnly = !write;
+
+    const TokenInfo token = findToken(env);
+    if (token.token.empty() && !dryRun) {
+        return fail(err, "adding a deploy key needs a GitHub token with admin rights on " + owner + "/" + repo +
+                             " (set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN)");
+    }
+
+    fs::path pubFile = keyFile;
+    pubFile += ".pub";
+    std::error_code ec;
+    const bool keyExists = fs::exists(keyFile, ec);
+    out << std::format("Deploy key for {}/{} ({})\n", owner, repo, readOnly ? "read-only" : "read and write");
+    out << "  key file   : " << pathToUtf8(keyFile) << (keyExists ? " (exists, reused)" : " (new " + keyType + " key)") << "\n";
+    out << "  title      : " << keyTitle << "\n";
+    if (!noSshConfig) {
+        out << "  ssh config : " << pathToUtf8(configFile) << " (Host " << hostAlias << ")\n";
+        out << "  known_hosts: " << pathToUtf8(knownFile) << " (" << sshHost << " keys from " << api << "/meta)\n";
+    }
+    if (dryRun) {
+        out << "\nDry run: nothing was created or sent.\n";
+        if (token.token.empty()) out << "Note: no GitHub token is set; the real run needs one.\n";
+        return kExitOk;
+    }
+
+    auto runner = env.makeRunner();
+    auto pair = ensureKeyPair(keyFile, keyType, "gitz deploy key " + owner + "/" + repo, *runner);
+    if (!pair) return fail(err, pair.error());
+    out << "\n" << (pair->created ? "Created " : "Using ") << pathToUtf8(keyFile) << "\n";
+
+    auto http = env.makeHttp();
+    GitHubClient github(*http, api, token.token);
+    // Already a deploy key here (a second run)? Then there is nothing to add.
+    std::optional<DeployKey> existing;
+    if (!pair->created) {
+        if (auto keys = github.listDeployKeys(owner, repo)) {
+            const std::string mine = keyBody(pair->publicKey);
+            for (const auto& k : *keys) {
+                if (keyBody(k.key) == mine) existing = k;
+            }
+        }
+    }
+    if (existing) {
+        out << std::format("{}/{} already has this key as deploy key \"{}\" (id {}, {})\n", owner, repo,
+                           existing->title, existing->id, existing->readOnly ? "read-only" : "read and write");
+        if (existing->readOnly != readOnly) {
+            err << "gitz: warning: the existing deploy key is " << (existing->readOnly ? "read-only" : "read and write")
+                << "; GitHub cannot change that. Delete it on the repository's Settings > Deploy keys page and run "
+                   "this again to change it.\n";
+        }
+    } else {
+        auto added = github.addDeployKey(owner, repo, keyTitle, pair->publicKey, readOnly);
+        if (!added) return fail(err, added.error());
+        out << std::format("Added deploy key \"{}\" (id {}, {}) to {}/{}\n", added->title.empty() ? keyTitle : added->title,
+                           added->id, added->readOnly ? "read-only" : "read and write", owner, repo);
+    }
+
+    if (!noSshConfig) {
+        auto hostKeys = github.sshHostKeys();
+        if (!hostKeys) {
+            err << "gitz: warning: could not read GitHub's SSH host keys (" << hostKeys.error()
+                << "); ssh will ask you to confirm " << sshHost << " on first use\n";
+        } else {
+            std::string existing;
+            if (fs::exists(knownFile, ec)) {
+                auto t = readTextFile(knownFile);
+                if (!t) return fail(err, t.error());
+                existing = *t;
+            }
+            const auto missing = missingKnownHosts(existing, sshHost, *hostKeys);
+            if (missing.empty()) {
+                out << "known_hosts already has " << sshHost << "'s keys\n";
+            } else {
+                std::string text;
+                for (const auto& line : missing) text += line + "\n";
+                if (auto w = appendPrivateFile(knownFile, text); !w) return fail(err, w.error());
+                out << "Added " << missing.size() << " " << sshHost << " host keys to " << pathToUtf8(knownFile) << "\n";
+            }
+        }
+
+        std::string configText;
+        if (fs::exists(configFile, ec)) {
+            auto t = readTextFile(configFile);
+            if (!t) return fail(err, t.error());
+            configText = *t;
+        }
+        if (sshConfigHasHost(configText, hostAlias)) {
+            out << "ssh config already has Host " << hostAlias << "; not changed (check it uses "
+                << pathToUtf8(keyFile) << ")\n";
+        } else {
+            if (auto w = appendPrivateFile(configFile, sshConfigBlock(hostAlias, sshHost, keyFile)); !w) {
+                return fail(err, w.error());
+            }
+            out << "Added Host " << hostAlias << " to " << pathToUtf8(configFile) << "\n";
+        }
+        out << "\nUse it with:\n"
+            << "  git clone git@" << hostAlias << ":" << owner << "/" << repo << ".git\n"
+            << "  git remote set-url origin git@" << hostAlias << ":" << owner << "/" << repo << ".git\n";
+    } else {
+        out << "\nUse it with:\n  GIT_SSH_COMMAND=\"ssh -i " << pathToUtf8(keyFile)
+            << " -o IdentitiesOnly=yes\" git clone git@" << sshHost << ":" << owner << "/" << repo << ".git\n";
     }
     return kExitOk;
 }
@@ -422,6 +1128,12 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
     const std::span<const std::string> rest(args.begin() + 1, args.end());
     if (command == "init") return cmdInit(rest, cwd, out, err);
     if (command == "list" || command == "repos") return cmdList(rest, env, cwd, dashC, out, err);
+    if (command == "clone") return cmdClone(rest, env, cwd, dashC, out, err);
+    if (command == "pull") return cmdPull(rest, env, cwd, dashC, out, err);
+    if (command == "check") return cmdCheck(rest, env, cwd, dashC, out, err);
+    if (command == "local") return cmdLocal(rest, env, cwd, dashC, out, err);
+    if (command == "config") return cmdConfig(rest, env, cwd, dashC, out, err);
+    if (command == "deploy-key") return cmdDeployKey(rest, env, cwd, dashC, out, err);
     return usage(err, "unknown command: " + command);
 }
 

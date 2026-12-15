@@ -4,12 +4,18 @@
 
 gitz is a command-line tool for managing a folder full of git repositories. It is written in C++23, builds with CMake, and can be debugged in VS Code.
 
-It currently has two features:
-
 | Command | What it does |
 | --- | --- |
 | `gitz init [DIR] --owner <account>` | Turns a folder into a gitz workspace |
-| `gitz list [ACCOUNT]` | Lists **every** repository of a GitHub user or organization (follows pagination) |
+| `gitz config [KEY [VALUE]]` | Shows or changes a workspace setting |
+| `gitz list [ACCOUNT]` | Lists **every** repository of a GitHub user or organization (follows pagination), optionally saves or exports the list |
+| `gitz clone [ACCOUNT]` | Clones every listed repository that is not in the folder yet (`--dry-run` to preview) |
+| `gitz pull [ACCOUNT]` | Runs `git pull` in every listed repository and writes a report; `--all` pulls every git repository under the folder |
+| `gitz check [ACCOUNT]` | Compares the list with the folder: missing clones, wrong remotes, extra repositories |
+| `gitz local` | Lists the folders in the repos folder |
+| `gitz deploy-key [OWNER/]REPO` | Gives this computer SSH access to one repository with its own deploy key |
+
+`clone`, `pull` and `check` need `git` on the PATH; `deploy-key` needs `ssh-keygen` (it comes with OpenSSH, which Windows 11 and Git for Windows include). gitz runs these programs directly, never through a shell.
 
 ## 1. Requirements
 
@@ -18,7 +24,7 @@ It currently has two features:
 | Windows 11 | Visual Studio 2022 17.4+ (or VS 2026) with the "Desktop development with C++" workload, or MSYS2 UCRT64 g++ 13+ | CMake 3.25+, Ninja (bundled with Visual Studio) |
 | Linux | g++ 13+ or clang 19+ | CMake 3.25+, Ninja, libcurl development package (Ubuntu: `sudo apt install libcurl4-openssl-dev`) |
 
-Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` shows the target, for example `gitz 0.1.0 (windows x64, 64-bit)`.
+Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` shows the target, for example `gitz 1.0.0 (windows x64, 64-bit)`.
 
 Nothing else needs to be downloaded:
 
@@ -90,16 +96,19 @@ This creates:
 D:\work\my-repos\
   .gitz\
     config.json     workspace settings
-    cache\          lists saved by gitz list --save
-  repos\            clones will go here (used by the next features)
+    cache\          lists saved by gitz list --save (and by clone/pull/check)
+    reports\        reports written by gitz pull and gitz check
+  repos\            gitz clone puts the clones here
 ```
 
 `config.json`:
 
 ```json
 {
+  "clone_protocol": "ssh",
   "created_at": "2026-12-15T03:13:01Z",
   "github": {
+    "affiliation": "owner",
     "api_url": "https://api.github.com",
     "default_owner": "rojarsmith"
   },
@@ -173,10 +182,136 @@ Options:
 | `--json` | Print a JSON array (with clone_url, ssh_url, default branch, and more) for other tools |
 | `--no-forks` | Hide forks |
 | `--no-archived` | Hide archived repositories |
-| `--save` | Also save the list to the workspace as `.gitz\cache\<account>.json` |
+| `--save` | Also save the list to the workspace as `.gitz\cache\<account>.json`; clone, pull and check use it |
+| `--export FILE` | Also write the list as `public\|private URL` lines |
+| `--protocol ssh\|https` | Which URL `--export` writes (default: the workspace's `protocol`, or ssh) |
+| `--affiliation LIST` | Your own account only (needs a token): `owner`, `collaborator`, `organization_member`, comma-separated. Default: the workspace's `affiliation`, or `owner` |
+| `--per-page N` | Repositories per API request, 1 to 100 (default 100) |
 | `--no-token` | Call the API anonymously even when a token is set |
+| `--api-url URL` | Another GitHub API, for example GitHub Enterprise |
 
-### 3.3 Token (optional)
+With `--json`, notes such as "affiliation was ignored" go to stderr, so stdout stays valid JSON.
+
+### 3.3 Workspace settings
+
+```powershell
+gitz config                      # show every setting
+gitz config protocol https       # clone with https URLs instead of ssh
+gitz config affiliation owner,collaborator
+gitz config owner my-org
+```
+
+Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`. The token is not a setting: it is only read from the environment, never from a file (section 3.10).
+
+### 3.4 Where clone, pull and check get the list
+
+`clone`, `pull` and `check` work on a list of repositories. gitz takes it from the first of these that applies:
+
+1. `--from FILE`: a list file. It can be
+   - a list saved by gitz (`.gitz\cache\*.json`) or the output of `gitz list --json`,
+   - a text file with `public|private URL` per line (what `gitz list --export` writes),
+   - or plain lines with one clone URL each. Lines starting with `#` are ignored.
+2. The list saved in the workspace for that account (`.gitz\cache\<account>.json`).
+3. GitHub. Inside a workspace the fetched list is saved, so the next command does not call GitHub again. `--refresh` always fetches again.
+
+The repositories go into the workspace's repos folder, or into `--dir DIR`. Outside a workspace, `--dir` is required. Each repository's folder is its name (`repos\<name>`). Names that are not safe as folder names, and a second repository with the same name, are skipped and reported as SKIPPED.
+
+`--no-forks` and `--no-archived` filter the list the same way as for `gitz list`.
+
+### 3.5 Clone everything
+
+```powershell
+gitz clone --dry-run       # what would be cloned
+gitz clone                 # clone what is missing
+gitz clone --protocol https
+gitz clone --from D:\old\urls.txt --dir D:\src
+```
+
+Existing folders are never touched (EXISTS). For each repository gitz runs `git clone -- <URL> <name>` in the target folder. The exit code is 1 when at least one clone FAILED.
+
+```
+[CLONED]      alpha
+[EXISTS]      beta  folder already exists
+[FAILED]      gamma fatal: Could not read from remote repository.
+```
+
+The ssh URLs need an SSH key that GitHub accepts for your account. If you have none, use `--protocol https` or `gitz config protocol https`.
+
+### 3.6 Pull everything
+
+```powershell
+gitz pull                  # every listed repository that has a folder
+gitz pull --ff-only        # never create merge commits
+gitz pull --all            # every git repository under the folder, no list needed
+gitz pull --all --dir D:\src
+```
+
+The report is printed and saved to `.gitz\reports\pull.txt` (`--report FILE` to change, `--no-report` to skip). Statuses: OK, FAILED, NOT_A_GIT_REPO, MISSING (listed but not cloned), SKIPPED. The exit code is 1 when at least one pull FAILED, so a script can tell.
+
+```
+GitHub Pull Report
+Generated: 2026-12-15T05:49:03Z
+Source list: D:\work\my-repos\.gitz\cache\rojarsmith.json (saved list, 3 entries)
+Target directory: D:\work\my-repos\repos
+
+[OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +-
+[FAILED] beta  error: Your local changes to the following files would be overwritten by merge: | f.txt | ...
+[OK]     gamma Already up to date.
+
+Summary: 1 FAILED, 2 OK
+```
+
+`--all` searches sub-folders too, skips symbolic links, and does not look inside a repository it found.
+
+### 3.7 Check the folder against the list
+
+```powershell
+gitz check
+gitz check --strict        # exit code 1 if anything is not OK
+```
+
+For each listed repository: OK, MISSING, NOT_A_GIT_REPO, NO_REMOTE (no `origin`) or REMOTE_MISMATCH (`origin` points to another repository). Git repositories in the folder that are not in the list are shown as EXTRA. The remote check compares owner and name, ignoring case and whether the URL is ssh or https. The report is saved to `.gitz\reports\check.txt`.
+
+```
+[OK] alpha git@github.com:rojarsmith/alpha.git
+[OK] beta  git@github.com:rojarsmith/beta.git
+
+Extra local git repositories not in the list:
+[EXTRA] old-copy remote: https://github.com/rojarsmith/gamma.git
+
+Summary: 2 OK, 1 EXTRA
+```
+
+### 3.8 List the local folders
+
+```powershell
+gitz local                 # names, one per line
+gitz local --long          # also: is it a git repository, and its origin
+gitz local --output projects.txt
+```
+
+### 3.9 Deploy key for one repository
+
+Run this **on the computer that needs access**, for example a server that pulls one repository:
+
+```bash
+gitz deploy-key rojarsmith/my-app            # read-only
+gitz deploy-key my-app --write               # owner from the workspace; allows push
+gitz deploy-key my-app --dry-run             # only show what would happen
+```
+
+What it does:
+
+1. Makes a key pair `~/.ssh/gitz-deploy-<owner>-<repo>` with `ssh-keygen` (ed25519; `--type rsa` for RSA 4096). An existing key is reused.
+2. Adds the public key to the repository as a deploy key, **read-only** unless `--write` is given. If the repository already has this key, nothing is added.
+3. Adds GitHub's SSH host keys to `~/.ssh/known_hosts`. They come from GitHub's `/meta` API over HTTPS, so no unverified `ssh-keyscan` is needed.
+4. Adds a `Host github.com-<owner>-<repo>` block to `~/.ssh/config` that uses the key. An existing block with that name is left alone.
+
+Then clone with `git clone git@github.com-<owner>-<repo>:<owner>/<repo>.git`. Each repository gets its own key because GitHub accepts a deploy key on one repository only.
+
+This needs a token with the "Administration: Read and write" permission on that repository (classic token: `repo`). On Linux and macOS, the key, config and known_hosts files are made readable only by you (600). `--no-ssh-config` leaves `~/.ssh/config` and known_hosts alone; `--ssh-config`, `--known-hosts`, `--key`, `--host-alias` and `--title` change the defaults.
+
+### 3.10 Token (optional, except for deploy-key)
 
 Without a token, only public repositories are visible, and GitHub allows 60 requests per hour per IP address. With a token:
 
@@ -191,17 +326,17 @@ $env:GITHUB_TOKEN = "<your token>"
 gitz list rojarsmith
 ```
 
-Create a token on GitHub under Settings → Developer settings → Personal access tokens. A fine-grained token needs only "Metadata: read"; to list private repositories, give it access to those repositories.
+Create a token on GitHub under Settings → Developer settings → Personal access tokens. A fine-grained token needs only "Metadata: read"; to list private repositories, give it access to those repositories. `gitz deploy-key` also needs "Administration: Read and write" on the repository. Cloning and pulling use git's own credentials (your SSH key or credential helper), not this token.
 
 ## 4. Debugging in VS Code
 
 1. Choose a preset as in section 2.
 2. Set a breakpoint in `GitHubClient::listRepos` in `src/github.cpp`.
 3. In Run and Debug, pick a configuration and press `F5`:
-   - `gitz list (MSVC)`, `gitz init (MSVC)`, `gitz unit tests (MSVC)`
-   - `gitz list (MinGW gdb)`, `gitz init (MinGW gdb)`
-   - `gitz list (Linux gdb)`, `gitz init (Linux gdb)`, `gitz unit tests (Linux gdb)`
-4. It builds first, then asks for the account to list (default `rojarsmith`) or the folder to initialize (default `build/try-workspace`).
+   - `gitz list (MSVC)`, `gitz init (MSVC)`, `gitz clone/pull/check/local (MSVC)`, `gitz unit tests (MSVC)`
+   - `gitz list (MinGW gdb)`, `gitz init (MinGW gdb)`, `gitz clone/pull/check/local (MinGW gdb)`
+   - `gitz list (Linux gdb)`, `gitz init (Linux gdb)`, `gitz clone/pull/check/local (Linux gdb)`, `gitz unit tests (Linux gdb)`
+4. It builds first, then asks for the account to list (default `rojarsmith`), the folder to initialize (default `build/try-workspace`), or the workspace and the command to run.
 
 To debug with a token, start VS Code with `code .` from a terminal where `GITHUB_TOKEN` is set, so the variable is passed through.
 
@@ -212,15 +347,22 @@ To stop at the first failing unit test, set a breakpoint in `testFailed()` in `t
 ```
 src/
   main.cpp            entry point: wires in the real environment, current folder and HTTP
-  cli.h / cli.cpp     argument parsing and the init / list commands
+  cli.h / cli.cpp     argument parsing and every command
   workspace.*         creating a workspace, finding it from sub-folders, config.json
-  github.*            GitHub API: user vs. organization, pagination, error messages
+  github.*            GitHub API: user vs. organization, pagination, deploy keys, /meta, error messages
+  repolist.*          reading and writing repository lists, parsing GitHub URLs
+  localrepos.*        clone / pull / check over a folder, and the report format
+  deploykey.*         ssh key files, ~/.ssh/config and known_hosts
+  runner.h / runner.cpp  running git and ssh-keygen (interface, Windows argument quoting)
+  runner_win.cpp      Windows implementation (CreateProcessW)
+  runner_posix.cpp    Linux / macOS implementation (fork + execvp)
   http.h              HTTP interface
   http_winhttp.cpp    Windows implementation (WinHTTP)
   http_curl.cpp       Linux / macOS implementation (libcurl)
   http_common.cpp     shared header parsing
   utf8.*              conversions between UTF-8, Windows wide strings and paths
-tests/tests.cpp       unit tests (fake HTTP, no network)
+tests/tests.cpp       unit tests (fake HTTP and fake git, no network) and one test with real git
+                      on local repositories (Linux / macOS)
 third_party/nlohmann  JSON library
 ```
 
@@ -229,7 +371,7 @@ GitHub API calls made by `gitz list`:
 1. `GET /users/<account>`: checks the account exists and whether it is a user or an organization.
 2. With a token, `GET /user`: checks whether the account is the token's own.
 3. One of these endpoints, 100 per page, following the `Link` header's `rel="next"` to the last page:
-   - your own account: `/user/repos?affiliation=owner` (includes private)
+   - your own account: `/user/repos?affiliation=owner` (includes private; `--affiliation` or the `affiliation` setting changes `owner`)
    - an organization: `/orgs/<org>/repos?type=all`
    - another user: `/users/<account>/repos?type=owner`
 
@@ -245,5 +387,5 @@ If a next-page link points anywhere other than the API host, gitz stops rather t
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | The command failed (account not found, network error, rate limit, and so on) |
+| 1 | The command failed (account not found, network error, rate limit, and so on). For `clone` and `pull`: at least one repository FAILED. For `check --strict`: something is not OK |
 | 2 | Wrong command or options |

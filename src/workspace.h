@@ -7,7 +7,8 @@
 //     .gitz/
 //       config.json   workspace settings (see WorkspaceConfig)
 //       cache/        saved repo lists (`gitz list --save`)
-//     repos/          where clones will live (used by later features)
+//       reports/      last pull / check reports
+//     repos/          clones (`gitz clone`), one folder per repository
 //
 // Any gitz command run inside the workspace (or a sub-directory of it) finds
 // it by walking up the directory tree looking for .gitz/config.json, the same
@@ -33,6 +34,8 @@ struct WorkspaceConfig {
     std::string reposDir = "repos";       // relative to the workspace root
     std::string githubApiUrl = kDefaultApiUrl;
     std::string defaultOwner;             // GitHub account used when none is given
+    std::string affiliation = "owner";    // list: which of your own repos (see ListOptions)
+    std::string cloneProtocol = "ssh";    // clone: "ssh" or "https"
     std::string createdAt;                // ISO 8601, UTC
 };
 
@@ -43,6 +46,7 @@ struct Workspace {
     [[nodiscard]] std::filesystem::path metaDir() const { return root / kWorkspaceDirName; }
     [[nodiscard]] std::filesystem::path configPath() const { return metaDir() / kConfigFileName; }
     [[nodiscard]] std::filesystem::path cacheDir() const { return metaDir() / "cache"; }
+    [[nodiscard]] std::filesystem::path reportsDir() const { return metaDir() / "reports"; }
     [[nodiscard]] std::filesystem::path reposPath() const;
 };
 

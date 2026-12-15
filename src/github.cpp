@@ -13,7 +13,6 @@ namespace gitz {
 
 namespace {
 
-constexpr int kPerPage = 100;
 constexpr int kMaxPages = 1000;  // 100,000 repos; guards against a looping Link header
 
 std::string str(const json& j, const char* key) {
@@ -70,7 +69,10 @@ std::expected<std::vector<Repo>, std::string> parseRepoArray(const std::string& 
         Repo r;
         r.name = str(item, "name");
         r.fullName = str(item, "full_name");
-        if (auto o = item.find("owner"); o != item.end() && o->is_object()) r.owner = str(*o, "login");
+        if (auto o = item.find("owner"); o != item.end()) {
+            if (o->is_object()) r.owner = str(*o, "login");
+            else if (o->is_string()) r.owner = o->get<std::string>();  // gitz's own saved lists
+        }
         r.description = str(item, "description");
         r.language = str(item, "language");
         r.defaultBranch = str(item, "default_branch");
@@ -84,9 +86,10 @@ std::expected<std::vector<Repo>, std::string> parseRepoArray(const std::string& 
         r.archived = boolean(item, "archived");
         r.visibility = str(item, "visibility");
         if (r.visibility.empty()) r.visibility = r.isPrivate ? "private" : "public";
-        if (auto s = item.find("size"); s != item.end() && s->is_number_integer()) {
-            r.sizeKb = s->get<long long>();
+        for (const char* key : {"size", "size_kb"}) {
+            if (auto s = item.find(key); s != item.end() && s->is_number_integer()) r.sizeKb = s->get<long long>();
         }
+        if (r.fullName.empty() && !r.owner.empty()) r.fullName = r.owner + "/" + r.name;
         repos.push_back(std::move(r));
     }
     return repos;
@@ -122,14 +125,17 @@ GitHubClient::GitHubClient(HttpClient& http, std::string apiUrl, std::string tok
     while (!apiUrl_.empty() && apiUrl_.back() == '/') apiUrl_.pop_back();
 }
 
-std::expected<HttpResponse, std::string> GitHubClient::request(const std::string& url) {
+std::expected<HttpResponse, std::string> GitHubClient::request(const std::string& url,
+                                                               const std::string& method,
+                                                               const std::string& body) {
     std::vector<HttpHeader> headers = {
         {"Accept", "application/vnd.github+json"},
         {"X-GitHub-Api-Version", "2022-11-28"},
         {"User-Agent", "gitz"},
     };
     if (!token_.empty()) headers.push_back({"Authorization", "Bearer " + token_});
-    return http_.get(url, headers);
+    if (!body.empty()) headers.push_back({"Content-Type", "application/json"});
+    return http_.send(method, url, headers, body);
 }
 
 std::string GitHubClient::describeFailure(const HttpResponse& r, const std::string& what) const {
@@ -168,10 +174,17 @@ std::string GitHubClient::describeFailure(const HttpResponse& r, const std::stri
                        apiMessage.empty() ? "" : ": " + apiMessage);
 }
 
-std::expected<RepoList, std::string> GitHubClient::listRepos(const std::string& account) {
+std::expected<RepoList, std::string> GitHubClient::listRepos(const std::string& account,
+                                                            const ListOptions& options) {
     if (!isValidLogin(account)) {
         return std::unexpected("'" + account + "' is not a valid GitHub user or organization name");
     }
+    auto affiliation = normalizeAffiliation(options.affiliation);
+    if (!affiliation) return std::unexpected(affiliation.error());
+    if (options.perPage < 1 || options.perPage > 100) {
+        return std::unexpected("per page must be between 1 and 100");
+    }
+    const int perPage = options.perPage;
 
     RepoList result;
     result.authenticated = !token_.empty();
@@ -210,13 +223,14 @@ std::expected<RepoList, std::string> GitHubClient::listRepos(const std::string& 
     // 3. Fetch every page.
     std::string url;
     if (result.isSelf) {
-        url = std::format("{}/user/repos?affiliation=owner&sort=full_name&per_page={}", apiUrl_, kPerPage);
+        url = std::format("{}/user/repos?affiliation={}&sort=full_name&per_page={}", apiUrl_, *affiliation,
+                          perPage);
     } else if (result.type == AccountType::Organization) {
         url = std::format("{}/orgs/{}/repos?type=all&sort=full_name&per_page={}", apiUrl_, result.login,
-                          kPerPage);
+                          perPage);
     } else {
         url = std::format("{}/users/{}/repos?type=owner&sort=full_name&per_page={}", apiUrl_,
-                          result.login, kPerPage);
+                          result.login, perPage);
     }
     result.endpoint = url;
 
@@ -244,9 +258,140 @@ std::expected<RepoList, std::string> GitHubClient::listRepos(const std::string& 
     }
 
     std::ranges::sort(result.repos, [](const Repo& a, const Repo& b) {
-        return lowerAscii(a.name) < lowerAscii(b.name);
+        const auto na = lowerAscii(a.name), nb = lowerAscii(b.name);
+        return na != nb ? na < nb : lowerAscii(a.fullName) < lowerAscii(b.fullName);
     });
     return result;
+}
+
+std::expected<DeployKey, std::string> GitHubClient::addDeployKey(const std::string& owner,
+                                                                 const std::string& repo,
+                                                                 const std::string& title,
+                                                                 const std::string& publicKey,
+                                                                 bool readOnly) {
+    if (token_.empty()) {
+        return std::unexpected("adding a deploy key needs a GitHub token with admin rights on " + owner + "/" +
+                               repo + " (set GITHUB_TOKEN)");
+    }
+    const json body = {{"title", title}, {"key", publicKey}, {"read_only", readOnly}};
+    auto r = request(std::format("{}/repos/{}/{}/keys", apiUrl_, owner, repo), "POST", body.dump());
+    if (!r) return std::unexpected(r.error());
+    const json j = json::parse(r->body, nullptr, false);
+    const std::string apiMessage = (!j.is_discarded() && j.is_object()) ? str(j, "message") : "";
+    if (r->status == 201 || r->status == 200) {
+        DeployKey key;
+        if (!j.is_discarded() && j.is_object()) {
+            if (auto id = j.find("id"); id != j.end() && id->is_number_integer()) key.id = id->get<long long>();
+            key.title = str(j, "title");
+            key.key = str(j, "key");
+            if (auto ro = j.find("read_only"); ro != j.end() && ro->is_boolean()) key.readOnly = ro->get<bool>();
+            else key.readOnly = readOnly;
+        }
+        return key;
+    }
+    if (r->status == 404 || r->status == 403) {
+        return std::unexpected(std::format(
+            "GitHub answered {} for {}/{}: the repository does not exist, or the token cannot manage its "
+            "deploy keys (needs admin rights: a classic token with the \"repo\" scope, or a fine-grained "
+            "token with \"Administration: Read and write\"){}",
+            r->status, owner, repo, apiMessage.empty() ? "" : " - " + apiMessage));
+    }
+    if (r->status == 422) {
+        std::string detail = apiMessage;
+        if (!j.is_discarded() && j.is_object()) {
+            if (auto errs = j.find("errors"); errs != j.end() && errs->is_array()) {
+                for (const auto& e : *errs) {
+                    if (e.is_object() && !str(e, "message").empty()) detail += " (" + str(e, "message") + ")";
+                }
+            }
+        }
+        return std::unexpected("GitHub refused the key: " + detail +
+                               ". A key can be a deploy key on only one repository and cannot also be "
+                               "a key on your account; use a separate key per repository.");
+    }
+    return std::unexpected(describeFailure(*r, "adding the deploy key"));
+}
+
+std::expected<std::vector<DeployKey>, std::string> GitHubClient::listDeployKeys(const std::string& owner,
+                                                                              const std::string& repo) {
+    auto r = request(std::format("{}/repos/{}/{}/keys?per_page=100", apiUrl_, owner, repo));
+    if (!r) return std::unexpected(r.error());
+    if (r->status != 200) return std::unexpected(describeFailure(*r, "listing deploy keys"));
+    const json j = json::parse(r->body, nullptr, false);
+    if (j.is_discarded() || !j.is_array()) return std::unexpected("GitHub returned an unexpected deploy key list");
+    std::vector<DeployKey> keys;
+    for (const auto& item : j) {
+        if (!item.is_object()) continue;
+        DeployKey k;
+        if (auto id = item.find("id"); id != item.end() && id->is_number_integer()) k.id = id->get<long long>();
+        k.title = str(item, "title");
+        k.key = str(item, "key");
+        if (auto ro = item.find("read_only"); ro != item.end() && ro->is_boolean()) k.readOnly = ro->get<bool>();
+        keys.push_back(std::move(k));
+    }
+    return keys;
+}
+
+std::expected<std::vector<std::string>, std::string> GitHubClient::sshHostKeys() {
+    auto r = request(apiUrl_ + "/meta");
+    if (!r) return std::unexpected(r.error());
+    if (r->status != 200) return std::unexpected(describeFailure(*r, "reading GitHub's SSH host keys"));
+    const json j = json::parse(r->body, nullptr, false);
+    std::vector<std::string> keys;
+    if (!j.is_discarded() && j.is_object()) {
+        if (auto it = j.find("ssh_keys"); it != j.end() && it->is_array()) {
+            for (const auto& k : *it) {
+                if (!k.is_string()) continue;
+                const auto key = k.get<std::string>();
+                // One line, "type base64", nothing that could add options to known_hosts.
+                if ((key.starts_with("ssh-") || key.starts_with("ecdsa-")) &&
+                    key.find_first_of("\r\n") == std::string::npos) {
+                    keys.push_back(key);
+                }
+            }
+        }
+    }
+    if (keys.empty()) return std::unexpected("GitHub's /meta answer had no SSH host keys");
+    return keys;
+}
+
+std::expected<std::string, std::string> normalizeAffiliation(const std::string& text) {
+    std::vector<std::string> seen;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        auto end = text.find(',', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string item = text.substr(pos, end - pos);
+        pos = end + 1;
+        item.erase(0, item.find_first_not_of(" \t"));
+        item.erase(item.find_last_not_of(" \t") + 1);
+        item = lowerAscii(item);
+        if (item.empty()) continue;
+        if (item != "owner" && item != "collaborator" && item != "organization_member") {
+            return std::unexpected("unknown affiliation '" + item +
+                                   "' (use owner, collaborator, organization_member, comma-separated)");
+        }
+        if (std::ranges::find(seen, item) != seen.end()) {
+            return std::unexpected("affiliation '" + item + "' is listed twice");
+        }
+        seen.push_back(item);
+    }
+    if (seen.empty()) return std::unexpected("affiliation is empty (use owner, collaborator, organization_member)");
+    std::string out;
+    for (const auto& s : seen) out += (out.empty() ? "" : ",") + s;
+    return out;
+}
+
+std::string webHostFromApiUrl(const std::string& apiUrl) {
+    std::string s = apiUrl;
+    if (auto scheme = s.find("://"); scheme != std::string::npos) s = s.substr(scheme + 3);
+    if (auto slash = s.find('/'); slash != std::string::npos) s = s.substr(0, slash);
+    if (auto at = s.rfind('@'); at != std::string::npos) s = s.substr(at + 1);
+    if (!s.starts_with('[')) {
+        if (auto colon = s.find(':'); colon != std::string::npos) s = s.substr(0, colon);  // drop the port
+    }
+    if (s.starts_with("api.")) s = s.substr(4);  // api.github.com -> github.com
+    return s;
 }
 
 }  // namespace gitz

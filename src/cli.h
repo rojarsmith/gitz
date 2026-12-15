@@ -1,10 +1,12 @@
 // gitz - command line front end.
 //
 // run() holds all command logic and takes its environment as parameters, so
-// tests can drive the whole CLI with a fake HTTP client and capture output.
+// tests can drive the whole CLI with a fake HTTP client and a fake process
+// runner and capture output.
 #pragma once
 
 #include "http.h"
+#include "runner.h"
 
 #include <filesystem>
 #include <functional>
@@ -16,7 +18,7 @@
 
 namespace gitz {
 
-inline constexpr const char* kVersion = "0.1.0";
+inline constexpr const char* kVersion = "1.0.0";
 
 struct Environment {
     std::filesystem::path cwd;
@@ -24,6 +26,10 @@ struct Environment {
     std::function<std::optional<std::string>(const std::string&)> getenv;
     // Creates the HTTP client used by commands that need the network.
     std::function<std::unique_ptr<HttpClient>()> makeHttp;
+    // Creates the runner for git and ssh-keygen (clone, pull, check, deploy-key).
+    std::function<std::unique_ptr<ProcessRunner>()> makeRunner;
+    // This computer's name, used in the default deploy key title.
+    std::string hostname;
 };
 
 // Exit codes

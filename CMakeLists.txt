@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gitz VERSION 0.1.0 LANGUAGES CXX)
+project(gitz VERSION 1.0.0 LANGUAGES CXX)
 
 # C++23: std::expected is used for error handling throughout.
 set(CMAKE_CXX_STANDARD 23)
@@ -26,8 +26,12 @@ option(GITZ_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang only)" OFF)
 # ---------------------------------------------------------------- core lib --
 add_library(gitz_core STATIC
     src/cli.cpp
+    src/deploykey.cpp
     src/github.cpp
     src/http_common.cpp
+    src/localrepos.cpp
+    src/runner.cpp
+    src/repolist.cpp
     src/utf8.cpp
     src/workspace.cpp
 )
@@ -47,9 +51,9 @@ if(GITZ_SANITIZE AND NOT MSVC)
     target_link_options(gitz_core PUBLIC -fsanitize=address,undefined)
 endif()
 
-# Platform HTTP backend.
+# Platform HTTP and process backends.
 if(WIN32)
-    target_sources(gitz_core PRIVATE src/http_winhttp.cpp)
+    target_sources(gitz_core PRIVATE src/http_winhttp.cpp src/runner_win.cpp)
     target_link_libraries(gitz_core PUBLIC winhttp)
     target_compile_definitions(gitz_core PUBLIC NOMINMAX UNICODE _UNICODE)
     if(MINGW)
@@ -58,7 +62,7 @@ if(WIN32)
     endif()
 else()
     find_package(CURL REQUIRED)
-    target_sources(gitz_core PRIVATE src/http_curl.cpp)
+    target_sources(gitz_core PRIVATE src/http_curl.cpp src/runner_posix.cpp)
     target_link_libraries(gitz_core PUBLIC CURL::libcurl)
 endif()
 

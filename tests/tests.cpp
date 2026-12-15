@@ -1,19 +1,26 @@
 // gitz unit tests. No framework: each TEST registers a function, CHECK
 // records failures and keeps going. Network calls go to FakeHttp, so the tests
-// run offline and never touch GitHub.
+// run offline and never touch GitHub. Commands that run git use FakeRunner,
+// except the git_* tests, which run the real git on throwaway repositories
+// in a temporary folder (skipped when git is not installed).
 //
 //   gitz_tests            run all tests
 //   gitz_tests list       run tests whose name contains "list"
 //   gitz_tests --list     print test names
 #include "cli.h"
+#include "deploykey.h"
 #include "github.h"
 #include "http.h"
+#include "localrepos.h"
+#include "runner.h"
+#include "repolist.h"
 #include "utf8.h"
 #include "workspace.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -99,8 +106,24 @@ struct FakeHttp final : HttpClient {
     std::vector<std::vector<HttpHeader>> requestedHeaders;
     std::string networkError;  // when set, every call fails with it
 
-    std::expected<HttpResponse, std::string> get(const std::string& url,
-                                                 const std::vector<HttpHeader>& headers) override {
+    std::vector<std::string> requestedMethods;
+    std::vector<std::string> requestedBodies;
+
+    std::expected<HttpResponse, std::string> send(const std::string& method, const std::string& url,
+                                                  const std::vector<HttpHeader>& headers,
+                                                  const std::string& body) override {
+        requestedMethods.push_back(method);
+        requestedBodies.push_back(body);
+        if (method != "GET") {
+            requestedUrls.push_back(url);
+            requestedHeaders.push_back(headers);
+            if (!networkError.empty()) return std::unexpected(networkError);
+            if (auto it = routes.find(method + " " + url); it != routes.end()) return it->second;
+            HttpResponse r;
+            r.status = 404;
+            r.body = R"({"message":"Not Found"})";
+            return r;
+        }
         requestedUrls.push_back(url);
         requestedHeaders.push_back(headers);
         if (!networkError.empty()) return std::unexpected(networkError);
@@ -155,15 +178,47 @@ std::string userJson(const std::string& login, const std::string& type = "User")
     return nlohmann::json{{"login", login}, {"type", type}}.dump();
 }
 
-// Runs the CLI against a FakeHttp and fixed environment variables.
+// ------------------------------------------------------------ fake runner --
+
+// Records every command; `handler` decides the result (default: exit 0).
+struct FakeRunner final : ProcessRunner {
+    struct Call {
+        std::vector<std::string> argv;
+        fs::path cwd;
+    };
+    std::vector<Call> calls;
+    std::function<std::expected<ProcessResult, std::string>(const std::vector<std::string>&, const fs::path&)> handler;
+
+    std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv, const fs::path& cwd) override {
+        calls.push_back({argv, cwd});
+        if (handler) return handler(argv, cwd);
+        return ProcessResult{0, ""};
+    }
+};
+
+// Runs the CLI against a FakeHttp, a process runner (the real one unless a
+// FakeRunner is given) and fixed environment variables.
 struct CliRun {
     int code = -1;
     std::string out;
     std::string err;
 };
 CliRun runCli(const std::vector<std::string>& args, const fs::path& cwd, FakeHttp* http,
-              std::map<std::string, std::string> envVars = {}) {
+              std::map<std::string, std::string> envVars = {}, ProcessRunner* runner = nullptr) {
     Environment env;
+    env.hostname = "testbox";
+    env.makeRunner = [runner]() -> std::unique_ptr<ProcessRunner> {
+        if (!runner) return makeDefaultProcessRunner();
+        struct Forward final : ProcessRunner {
+            ProcessRunner* target;
+            explicit Forward(ProcessRunner* t) : target(t) {}
+            std::expected<ProcessResult, std::string> run(const std::vector<std::string>& a,
+                                                          const fs::path& c) override {
+                return target->run(a, c);
+            }
+        };
+        return std::make_unique<Forward>(runner);
+    };
     env.cwd = cwd;
     env.getenv = [envVars](const std::string& name) -> std::optional<std::string> {
         if (auto it = envVars.find(name); it != envVars.end()) return it->second;
@@ -173,9 +228,10 @@ CliRun runCli(const std::vector<std::string>& args, const fs::path& cwd, FakeHtt
         struct Forward final : HttpClient {
             FakeHttp* target;
             explicit Forward(FakeHttp* t) : target(t) {}
-            std::expected<HttpResponse, std::string> get(const std::string& u,
-                                                         const std::vector<HttpHeader>& h) override {
-                return target->get(u, h);
+            std::expected<HttpResponse, std::string> send(const std::string& m, const std::string& u,
+                                                          const std::vector<HttpHeader>& h,
+                                                          const std::string& b) override {
+                return target->send(m, u, h, b);
             }
         };
         return std::make_unique<Forward>(http);
@@ -541,7 +597,7 @@ TEST(cli_help_and_version) {
     r = runCli({}, fs::current_path(), nullptr);
     CHECK_EQ(r.code, kExitUsage);
     r = runCli({"--version"}, fs::current_path(), nullptr);
-    CHECK(contains(r.out, "gitz 0.1.0"));
+    CHECK(contains(r.out, "gitz 1.0.0"));
     CHECK(contains(r.out, std::format("{}-bit", sizeof(void*) * 8)));
     CHECK_EQ(sizeof(void*), std::size_t{8});  // gitz builds are 64-bit by default
     r = runCli({"frobnicate"}, fs::current_path(), nullptr);
@@ -735,6 +791,714 @@ TEST(cli_dash_C_option) {
     auto r = runCli({"-C", "here", "init"}, tmp.path, &http);
     CHECK_EQ(r.code, kExitOk);
     CHECK(fs::is_regular_file(tmp.path / "here" / ".gitz" / "config.json"));
+}
+
+// ------------------------------------------------------------ process utils --
+
+TEST(process_quote_windows_arg) {
+    CHECK_EQ(quoteWindowsArg("plain"), std::string("plain"));
+    CHECK_EQ(quoteWindowsArg(""), std::string("\"\""));
+    CHECK_EQ(quoteWindowsArg("two words"), std::string("\"two words\""));
+    CHECK_EQ(quoteWindowsArg(R"(say "hi")"), std::string(R"("say \"hi\"")"));
+    CHECK_EQ(quoteWindowsArg(R"(C:\dir with space\)"), std::string(R"("C:\dir with space\\")"));
+    CHECK_EQ(quoteWindowsArg(R"(C:\no\space)"), std::string(R"(C:\no\space)"));
+}
+
+TEST(process_one_line) {
+    CHECK_EQ(oneLine("Updating a..b\nFast-forward\n file.txt | 1 +\n\n"),
+             std::string("Updating a..b | Fast-forward | file.txt | 1 +"));
+    CHECK_EQ(oneLine("  \r\n"), std::string(""));
+    CHECK_EQ(oneLine(std::string(600, 'x'), 10), std::string("xxxxxxxxxx..."));
+}
+
+TEST(process_default_runner_reports_missing_program) {
+    auto runner = makeDefaultProcessRunner();
+    auto r = runner->run({"gitz-no-such-program-xyz"}, fs::current_path());
+    CHECK(!r.has_value());
+    if (!r) CHECK(contains(r.error(), "not found on PATH"));
+}
+
+#ifdef _WIN32
+TEST(process_default_runner_windows) {
+    auto runner = makeDefaultProcessRunner();
+    auto r = runner->run({"cmd", "/c", "echo", "hello", "&", "exit", "3"}, fs::current_path());
+    CHECK(r.has_value());
+    if (r) {
+        CHECK_EQ(r->exitCode, 3);
+        CHECK(contains(r->output, "hello"));
+    }
+}
+#else
+TEST(process_default_runner_posix) {
+    auto runner = makeDefaultProcessRunner();
+    TempDir tmp;
+    auto r = runner->run({"sh", "-c", "pwd; echo oops >&2; exit 3"}, tmp.path);
+    CHECK(r.has_value());
+    if (r) {
+        CHECK_EQ(r->exitCode, 3);
+        CHECK(contains(r->output, "oops"));
+        CHECK(contains(r->output, tmp.path.filename().string()));
+    }
+    // Arguments are passed as they are, never through a shell.
+    r = runner->run({"echo", "a;b", "$HOME", "`x`"}, tmp.path);
+    CHECK(r.has_value());
+    if (r) CHECK_EQ(r->output, std::string("a;b $HOME `x`\n"));
+}
+#endif
+
+// --------------------------------------------------------------- repo list --
+
+TEST(repolist_parse_url) {
+    auto p = parseRepoUrl("git@github.com:rojarsmith/ai-lab.git");
+    CHECK(p.has_value());
+    if (p) {
+        CHECK_EQ(p->host, std::string("github.com"));
+        CHECK_EQ(p->owner, std::string("rojarsmith"));
+        CHECK_EQ(p->name, std::string("ai-lab"));
+    }
+    p = parseRepoUrl("https://github.com/Octo/Hello.World");
+    CHECK(p && p->owner == "Octo" && p->name == "Hello.World");
+    p = parseRepoUrl("ssh://git@ghe.example.com:2222/team/tool.git/");
+    CHECK(p && p->host == "ghe.example.com" && p->name == "tool");
+    p = parseRepoUrl("git@github.com-rojarsmith-gitz:rojarsmith/gitz.git");
+    CHECK(p && p->host == "github.com-rojarsmith-gitz" && p->name == "gitz");
+    CHECK(!parseRepoUrl("/srv/git/tool.git").has_value());
+    CHECK(!parseRepoUrl("https://github.com/only-owner").has_value());
+
+    CHECK(sameRepo("git@github.com:Octo/Hello.git", "https://github.com/octo/hello"));
+    CHECK(sameRepo("git@github.com-octo-hello:octo/hello.git", "git@github.com:octo/hello.git"));
+    CHECK(!sameRepo("git@github.com:someone-else/hello.git", "git@github.com:octo/hello.git"));
+    CHECK(sameRepo("/srv/git/tool.git", "/srv/git/tool.git"));
+    CHECK(!sameRepo("/srv/git/tool.git", "/srv/git/other.git"));
+
+    CHECK_EQ(repoNameFromUrl("/srv/git/tool.git/"), std::string("tool"));
+    CHECK_EQ(repoNameFromUrl("C:\\git\\tool.git"), std::string("tool"));
+    CHECK(isSafeFolderName("Hello.World_1-2"));
+    CHECK(!isSafeFolderName(".."));
+    CHECK(!isSafeFolderName("a/b"));
+    CHECK(!isSafeFolderName("a\\b"));
+    CHECK(!isSafeFolderName(""));
+}
+
+TEST(repolist_parse_text_formats) {
+    // "public|private URL" and plain URL lines, with a BOM,
+    // comments, blank lines and one bad line.
+    auto list = parseRepoList(
+        "\xEF\xBB\xBF"
+        "# my repos\n"
+        "public  git@github.com:rojarsmith/ai-lab.git\n"
+        "private https://github.com/rojarsmith/secret.git\r\n"
+        "\n"
+        "git@github.com:rojarsmith/code-quiz.git\n"
+        "too many words here\n"
+        "/srv/git/local-tool.git\n");
+    CHECK(list.has_value());
+    if (!list) return;
+    CHECK_EQ(list->repos.size(), std::size_t{4});
+    CHECK_EQ(list->warnings.size(), std::size_t{1});
+    if (list->repos.size() != 4) return;
+    CHECK_EQ(list->repos[0].name, std::string("ai-lab"));
+    CHECK_EQ(list->repos[0].sshUrl, std::string("git@github.com:rojarsmith/ai-lab.git"));
+    CHECK_EQ(list->repos[0].visibility, std::string("public"));
+    CHECK(list->repos[1].isPrivate);
+    CHECK_EQ(list->repos[1].cloneUrl, std::string("https://github.com/rojarsmith/secret.git"));
+    CHECK_EQ(list->repos[2].owner, std::string("rojarsmith"));
+    CHECK_EQ(list->repos[3].name, std::string("local-tool"));
+    CHECK_EQ(list->repos[3].cloneUrl, std::string("/srv/git/local-tool.git"));
+    // Either protocol falls back to the URL that exists.
+    CHECK_EQ(cloneUrlFor(list->repos[0], CloneProtocol::Https), std::string("git@github.com:rojarsmith/ai-lab.git"));
+}
+
+TEST(repolist_parse_json_formats) {
+    Repo r;
+    r.name = "alpha";
+    r.owner = "octo";
+    r.fullName = "octo/alpha";
+    r.sshUrl = "git@github.com:octo/alpha.git";
+    r.cloneUrl = "https://github.com/octo/alpha.git";
+    r.visibility = "public";
+    const std::string arr = reposToJson({r});
+    auto a = parseRepoList(arr);  // gitz list --json
+    CHECK(a && a->repos.size() == 1 && a->repos[0].owner == "octo" && a->repos[0].sshUrl == r.sshUrl);
+    auto b = parseRepoList("{\"account\":\"octo\",\"repos\":" + arr + "}");  // cache file
+    CHECK(b && b->repos.size() == 1 && b->repos[0].cloneUrl == r.cloneUrl);
+    CHECK(!parseRepoList("{\"account\":\"octo\"}").has_value());
+    CHECK(!parseRepoList("[not json").has_value());
+}
+
+TEST(repolist_to_text) {
+    Repo a, b;
+    a.name = "b";
+    a.sshUrl = "git@github.com:o/b.git";
+    a.cloneUrl = "https://github.com/o/b.git";
+    b.name = "a";
+    b.isPrivate = true;
+    b.sshUrl = "git@github.com:o/a.git";
+    b.cloneUrl = "https://github.com/o/a.git";
+    CHECK_EQ(repoListToText({a, b}, CloneProtocol::Ssh),
+             std::string("private git@github.com:o/a.git\npublic  git@github.com:o/b.git\n"));
+    CHECK_EQ(repoListToText({a}, CloneProtocol::Https), std::string("public  https://github.com/o/b.git\n"));
+    // The text it writes reads back as the same list.
+    auto back = parseRepoList(repoListToText({a, b}, CloneProtocol::Ssh));
+    CHECK(back && back->repos.size() == 2 && back->repos[0].isPrivate);
+}
+
+TEST(localrepos_plan_folders) {
+    std::vector<Repo> repos(3);
+    repos[0].name = "tool";
+    repos[0].fullName = "octo/tool";
+    repos[1].name = "Tool";
+    repos[1].fullName = "other/Tool";
+    repos[2].name = "..";
+    auto plan = planFolders(repos);
+    CHECK(plan[0].skipReason.empty());
+    CHECK(contains(plan[1].skipReason, "octo/tool"));
+    CHECK(!plan[2].skipReason.empty());
+}
+
+TEST(localrepos_report_format) {
+    std::vector<RepoResult> rows = {{"OK", "ok-repo", "Fast-forward"},
+                                    {"FAILED", "bad", "error: local changes"},
+                                    {"MISSING", "gone", "no local folder"}};
+    const std::string text = formatReport({"GitHub Pull Report", {{"Source list", "x.txt (3 entries)"}}}, rows,
+                                          {{"EXTRA", "old", "remote: git@github.com:o/old.git"}});
+    CHECK(contains(text, "GitHub Pull Report\nGenerated: "));
+    CHECK(contains(text, "Source list: x.txt (3 entries)\n"));
+    CHECK(contains(text, "[FAILED]  bad     error: local changes\n"));
+    CHECK(contains(text, "[OK]      ok-repo Fast-forward\n"));
+    CHECK(contains(text, "Extra local git repositories not in the list:\n[EXTRA] old remote:"));
+    CHECK(contains(text, "Summary: 1 FAILED, 1 MISSING, 1 OK, 1 EXTRA\n"));
+}
+
+// ------------------------------------------------------- github additions --
+
+TEST(github_affiliation_and_per_page) {
+    CHECK_EQ(normalizeAffiliation(" Owner, organization_member ").value_or("?"),
+             std::string("owner,organization_member"));
+    CHECK(!normalizeAffiliation("owner,owner").has_value());
+    CHECK(!normalizeAffiliation("member").has_value());
+    CHECK(!normalizeAffiliation(" , ").has_value());
+
+    FakeHttp http;
+    http.routes[kApi + "/users/rojar"] = ok(userJson("rojar"));
+    http.routes[kApi + "/user"] = ok(userJson("rojar"));
+    http.routes[kApi + "/user/repos?affiliation=owner,collaborator&sort=full_name&per_page=30"] =
+        ok(array({repoJson("rojar", "mine"), repoJson("friend", "shared")}));
+    GitHubClient gh(http, kApi, "t0ken");
+    auto list = gh.listRepos("rojar", {"owner,collaborator", 30});
+    CHECK(list.has_value());
+    if (list) CHECK_EQ(list->repos.size(), std::size_t{2});
+    CHECK(!gh.listRepos("rojar", {"owner", 0}).has_value());
+    CHECK(!gh.listRepos("rojar", {"nobody", 100}).has_value());
+
+    CHECK_EQ(webHostFromApiUrl("https://api.github.com"), std::string("github.com"));
+    CHECK_EQ(webHostFromApiUrl("https://ghe.example.com/api/v3"), std::string("ghe.example.com"));
+    CHECK_EQ(webHostFromApiUrl("http://127.0.0.1:8766"), std::string("127.0.0.1"));
+}
+
+TEST(github_add_deploy_key) {
+    FakeHttp http;
+    HttpResponse created;
+    created.status = 201;
+    created.body = R"({"id":77,"title":"gitz@box","read_only":true})";
+    http.routes["POST " + kApi + "/repos/octo/tool/keys"] = created;
+    GitHubClient gh(http, kApi, "t0ken");
+    auto key = gh.addDeployKey("octo", "tool", "gitz@box", "ssh-ed25519 AAAA test", true);
+    CHECK(key.has_value());
+    if (key) CHECK_EQ(key->id, 77LL);
+    const auto body = nlohmann::json::parse(http.requestedBodies.back());
+    CHECK_EQ(body["key"].get<std::string>(), std::string("ssh-ed25519 AAAA test"));
+    CHECK(body["read_only"].get<bool>());
+    CHECK_EQ(http.requestedMethods.back(), std::string("POST"));
+
+    HttpResponse inUse;
+    inUse.status = 422;
+    inUse.body = R"({"message":"Validation Failed","errors":[{"message":"key is already in use"}]})";
+    http.routes["POST " + kApi + "/repos/octo/tool/keys"] = inUse;
+    key = gh.addDeployKey("octo", "tool", "t", "ssh-ed25519 AAAA", true);
+    CHECK(!key && contains(key.error(), "key is already in use"));
+
+    key = gh.addDeployKey("octo", "missing", "t", "ssh-ed25519 AAAA", true);
+    CHECK(!key && contains(key.error(), "Administration"));
+
+    GitHubClient anonymous(http, kApi, "");
+    CHECK(!anonymous.addDeployKey("octo", "tool", "t", "ssh-ed25519 AAAA", true).has_value());
+
+    http.routes[kApi + "/meta"] = ok(R"({"ssh_keys":["ssh-ed25519 AAAAhost","bad\nline","ecdsa-sha2-nistp256 BBBB"]})");
+    auto keys = gh.sshHostKeys();
+    CHECK(keys && keys->size() == 2);
+}
+
+TEST(deploykey_ssh_files) {
+    const std::string config = "Host other\n  HostName x\nHost=github.com-octo-tool extra\n";
+    CHECK(sshConfigHasHost(config, "GITHUB.com-octo-tool"));
+    CHECK(sshConfigHasHost(config, "extra"));
+    CHECK(!sshConfigHasHost(config, "github.com"));
+    const std::string block = sshConfigBlock("github.com-octo-tool", "github.com", "/home/u/.ssh/k");
+    CHECK(contains(block, "Host github.com-octo-tool\n  HostName github.com\n  User git\n  IdentityFile /home/u/.ssh/k\n  IdentitiesOnly yes\n"));
+
+    const std::string known = "github.com,140.82.1.1 ssh-ed25519 AAAAhost\nother.com ssh-rsa CCCC\n";
+    auto missing = missingKnownHosts(known, "github.com", {"ssh-ed25519 AAAAhost", "ssh-rsa CCCC"});
+    CHECK_EQ(missing.size(), std::size_t{1});
+    if (!missing.empty()) CHECK_EQ(missing[0], std::string("github.com ssh-rsa CCCC"));
+}
+
+// ------------------------------------------------------- cli: new commands --
+
+// A workspace for owner "octo" whose GitHub has alpha, beta and an archived fork.
+struct OctoWorkspace {
+    TempDir tmp;
+    FakeHttp http;
+    fs::path ws;
+    OctoWorkspace() {
+        ws = tmp.path / "ws";
+        http.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+        http.routes[kApi + "/users/octo/repos?type=owner&sort=full_name&per_page=100"] =
+            ok(array({repoJson("octo", "beta"), repoJson("octo", "alpha"), repoJson("octo", "old", false, true, true)}));
+        runCli({"init", "ws", "--owner", "octo"}, tmp.path, &http);
+    }
+};
+
+TEST(cli_config_command) {
+    OctoWorkspace o;
+    auto r = runCli({"config"}, o.ws, &o.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "owner        octo"));
+    CHECK(contains(r.out, "protocol     ssh"));
+    r = runCli({"config", "protocol", "HTTPS"}, o.ws, &o.http);
+    CHECK_EQ(r.code, kExitOk);
+    r = runCli({"config", "protocol"}, o.ws, &o.http);
+    CHECK_EQ(r.out, std::string("https\n"));
+    r = runCli({"config", "affiliation", "owner, collaborator"}, o.ws, &o.http);
+    CHECK_EQ(r.out, std::string("affiliation = owner,collaborator\n"));
+    CHECK(contains(readFile(o.ws / ".gitz" / "config.json"), "\"affiliation\": \"owner,collaborator\""));
+    CHECK_EQ(runCli({"config", "affiliation", "everyone"}, o.ws, &o.http).code, kExitUsage);
+    CHECK_EQ(runCli({"config", "colour", "red"}, o.ws, &o.http).code, kExitUsage);
+    CHECK_EQ(runCli({"config", "owner", "bad name"}, o.ws, &o.http).code, kExitUsage);
+    CHECK_EQ(runCli({"config"}, o.tmp.path, &o.http).code, kExitError);  // not in a workspace
+}
+
+TEST(cli_list_export_and_affiliation) {
+    OctoWorkspace o;
+    auto r = runCli({"list", "--export", "repos.txt", "--no-archived"}, o.ws, &o.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(readFile(o.ws / "repos.txt"),
+             std::string("public  git@github.com:octo/alpha.git\npublic  git@github.com:octo/beta.git\n"));
+    r = runCli({"list", "--export", "repos.txt", "--protocol", "https", "--json"}, o.ws, &o.http);
+    CHECK(contains(readFile(o.ws / "repos.txt"), "https://github.com/octo/old.git"));
+    CHECK(nlohmann::json::parse(r.out, nullptr, false).is_array());  // stdout stays JSON
+
+    // --affiliation is ignored (with a note) for an account that is not yours.
+    r = runCli({"list", "--affiliation", "collaborator"}, o.ws, &o.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.err, "only applies to your own account"));
+    CHECK_EQ(runCli({"list", "--affiliation", "nope"}, o.ws, &o.http).code, kExitUsage);
+    CHECK_EQ(runCli({"list", "--per-page", "abc"}, o.ws, &o.http).code, kExitError);
+
+    // Your own account: the affiliation goes to /user/repos.
+    FakeHttp http;
+    http.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+    http.routes[kApi + "/user"] = ok(userJson("octo"));
+    http.routes[kApi + "/user/repos?affiliation=owner,organization_member&sort=full_name&per_page=100"] =
+        ok(array({repoJson("octo", "alpha"), repoJson("acme", "corp-tool", true)}));
+    r = runCli({"list", "--affiliation", "owner,organization_member"}, o.ws, &http, {{"GITHUB_TOKEN", "t"}});
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "corp-tool"));
+    CHECK(contains(r.out, "affiliation owner,organization_member"));
+}
+
+TEST(cli_clone_dry_run_saves_and_reuses_list) {
+    OctoWorkspace o;
+    FakeRunner runner;
+    auto r = runCli({"clone", "--dry-run"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "Dry run"));
+    CHECK(contains(r.out, "[WOULD_CLONE] alpha"));
+    CHECK(contains(r.out, "git@github.com:octo/alpha.git -> "));
+    CHECK(contains(r.out, "3 of 3 repositories would be cloned"));
+    CHECK(runner.calls.empty());
+    CHECK(fs::is_regular_file(o.ws / ".gitz" / "cache" / "octo.json"));  // fetched once, saved
+
+    // Second run uses the saved list: no GitHub calls.
+    const auto before = o.http.requestedUrls.size();
+    fs::create_directories(o.ws / "repos" / "beta");
+    r = runCli({"clone", "--dry-run", "--no-archived", "--protocol", "https"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(o.http.requestedUrls.size(), before);
+    CHECK(contains(r.out, "saved list"));
+    CHECK(contains(r.out, "[EXISTS]      beta"));
+    CHECK(contains(r.out, "https://github.com/octo/alpha.git"));
+    CHECK(contains(r.out, "1 hidden by filters"));
+    CHECK(contains(r.out, "1 of 2 repositories would be cloned (1 already present)"));
+
+    // --refresh goes back to GitHub.
+    r = runCli({"clone", "--dry-run", "--refresh"}, o.ws, &o.http, {}, &runner);
+    CHECK(o.http.requestedUrls.size() > before);
+    CHECK(contains(r.out, "just fetched from GitHub, 3 entries"));
+}
+
+TEST(cli_clone_runs_git_and_reports_failures) {
+    OctoWorkspace o;
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>& argv, const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+        if (argv.back() == "beta") return ProcessResult{128, "fatal: Could not read from remote repository.\n"};
+        fs::create_directories(cwd / argv.back() / ".git");
+        return ProcessResult{0, "Cloning into...\n"};
+    };
+    auto r = runCli({"clone", "--no-forks"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK_EQ(runner.calls.size(), std::size_t{2});
+    if (runner.calls.size() == 2) {
+        const std::vector<std::string> expected = {"git", "clone", "--", "git@github.com:octo/alpha.git", "alpha"};
+        CHECK(runner.calls[0].argv == expected);
+        CHECK_EQ(pathToUtf8(runner.calls[0].cwd), pathToUtf8(o.ws / "repos"));
+    }
+    CHECK(contains(r.out, "[CLONED]      alpha"));
+    CHECK(contains(r.out, "[FAILED]      beta  fatal: Could not read from remote repository."));
+    CHECK(contains(r.out, "Cloned 1 repositories, 1 failed"));
+
+    // git missing on PATH stops the command with a clear message.
+    FakeRunner noGit;
+    noGit.handler = [](const auto&, const auto&) -> std::expected<ProcessResult, std::string> {
+        return std::unexpected("'git' was not found on PATH");
+    };
+    r = runCli({"clone"}, o.ws, &o.http, {}, &noGit);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "'git' was not found on PATH"));
+}
+
+TEST(cli_clone_from_file_outside_workspace) {
+    TempDir tmp;
+    FakeHttp http;
+    FakeRunner runner;
+    std::ofstream(tmp.path / "list.txt") << "git@github.com:octo/alpha.git\nnot a line\n";
+    auto r = runCli({"clone", "--from", "list.txt", "--dir", "out", "--dry-run"}, tmp.path, &http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "[WOULD_CLONE] alpha"));
+    CHECK(contains(r.err, "warning"));
+    CHECK(http.requestedUrls.empty());
+    // Without --dir there is nowhere to clone to.
+    r = runCli({"clone", "--from", "list.txt"}, tmp.path, &http, {}, &runner);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "--dir"));
+    CHECK_EQ(runCli({"clone", "octo", "--from", "list.txt", "--dir", "x"}, tmp.path, &http, {}, &runner).code, kExitUsage);
+    CHECK_EQ(runCli({"clone", "--from", "missing.txt", "--dir", "x"}, tmp.path, &http, {}, &runner).code, kExitError);
+}
+
+TEST(cli_pull_report_and_exit_code) {
+    OctoWorkspace o;
+    fs::create_directories(o.ws / "repos" / "alpha" / ".git");
+    fs::create_directories(o.ws / "repos" / "beta" / ".git");
+    fs::create_directories(o.ws / "repos" / "old");  // not a git repo
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>& argv, const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+        if (cwd.filename() == "beta") {
+            return ProcessResult{1, "error: Your local changes to the following files would be overwritten by merge:\n\tshared.txt\n"};
+        }
+        return ProcessResult{0, argv.size() > 2 ? "Already up to date. (ff-only)\n" : "Already up to date.\n"};
+    };
+    auto r = runCli({"pull"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    const std::string report = readFile(o.ws / ".gitz" / "reports" / "pull.txt");
+    CHECK(contains(report, "GitHub Pull Report"));
+    CHECK(contains(report, "[OK]             alpha Already up to date."));
+    CHECK(contains(report, "[FAILED]         beta  error: Your local changes"));
+    CHECK(contains(report, "[NOT_A_GIT_REPO] old"));
+    CHECK(contains(report, "Summary: 1 FAILED, 1 NOT_A_GIT_REPO, 1 OK"));
+    CHECK(contains(r.out, "Report saved to"));
+
+    // --ff-only is passed on; --report puts the file elsewhere; all OK -> 0.
+    fs::remove_all(o.ws / "repos" / "beta");
+    r = runCli({"pull", "--ff-only", "--report", "my-pull.txt"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(readFile(o.ws / "my-pull.txt"), "(ff-only)"));
+    CHECK(contains(readFile(o.ws / "my-pull.txt"), "[MISSING]"));
+    CHECK_EQ(runCli({"pull", "--report", "x", "--no-report"}, o.ws, &o.http, {}, &runner).code, kExitUsage);
+}
+
+TEST(cli_pull_all_finds_nested_repos) {
+    TempDir tmp;
+    for (const char* d : {"a/.git", "group/b/.git", "group/b/sub/c/.git", "plain/x"}) {
+        fs::create_directories(tmp.path / "root" / d);
+    }
+    FakeHttp http;
+    FakeRunner runner;
+    auto r = runCli({"pull", "--all", "--dir", "root"}, tmp.path, &http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(runner.calls.size(), std::size_t{2});  // a and group/b; not inside b
+    CHECK(contains(r.out, "[OK]") && contains(r.out, "group/b"));
+    CHECK(!contains(r.out, "sub/c"));
+    CHECK(http.requestedUrls.empty());
+    CHECK_EQ(runCli({"pull", "--all", "octo", "--dir", "root"}, tmp.path, &http, {}, &runner).code, kExitUsage);
+}
+
+TEST(cli_check_statuses_and_strict) {
+    OctoWorkspace o;
+    for (const char* d : {"alpha/.git", "beta/.git", "stray/.git", "notes"}) fs::create_directories(o.ws / "repos" / d);
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>&, const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+        const auto name = cwd.filename().string();
+        if (name == "alpha") return ProcessResult{0, "git@github.com-octo-alpha:octo/alpha.git\n"};
+        if (name == "beta") return ProcessResult{0, "git@github.com:someone-else/beta.git\n"};
+        if (name == "stray") return ProcessResult{2, "error: No such remote 'origin'\n"};
+        return ProcessResult{1, ""};
+    };
+    auto r = runCli({"check"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "GitHub Clone Integrity Report"));
+    CHECK(contains(r.out, "[OK]              alpha"));
+    CHECK(contains(r.out, "[REMOTE_MISMATCH] beta  local remote is git@github.com:someone-else/beta.git"));
+    CHECK(contains(r.out, "[MISSING]         old"));
+    CHECK(contains(r.out, "[EXTRA] stray remote: (no origin remote)"));
+    CHECK(!contains(r.out, "notes"));
+    CHECK(contains(r.out, "Summary: 1 MISSING, 1 OK, 1 REMOTE_MISMATCH, 1 EXTRA"));
+    CHECK(fs::is_regular_file(o.ws / ".gitz" / "reports" / "check.txt"));
+    CHECK_EQ(runCli({"check", "--strict", "--no-report"}, o.ws, &o.http, {}, &runner).code, kExitError);
+}
+
+TEST(cli_local_lists_folders) {
+    OctoWorkspace o;
+    for (const char* d : {"zeta/.git", "Alpha", ".hidden"}) fs::create_directories(o.ws / "repos" / d);
+    FakeRunner runner;
+    runner.handler = [](const auto&, const auto&) -> std::expected<ProcessResult, std::string> {
+        return ProcessResult{0, "git@github.com:octo/zeta.git\n"};
+    };
+    auto r = runCli({"local", "--output", "names.txt"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(r.out, std::string("Alpha\nzeta\n"));
+    CHECK_EQ(readFile(o.ws / "names.txt"), std::string("Alpha\nzeta\n"));
+    CHECK(contains(r.err, "2 folders"));
+    r = runCli({"local", "--long"}, o.ws, &o.http, {}, &runner);
+    CHECK(contains(r.out, "zeta   yes  git@github.com:octo/zeta.git"));
+    CHECK(contains(r.out, "Alpha  no   -"));
+}
+
+// Fake ssh-keygen: writes the two key files it was asked for.
+FakeRunner keygenRunner() {
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>& argv, const fs::path&) -> std::expected<ProcessResult, std::string> {
+        if (argv.empty() || argv[0] != "ssh-keygen") return std::unexpected("unexpected program " + argv[0]);
+        auto f = std::ranges::find(argv, std::string("-f"));
+        if (f == argv.end() || f + 1 == argv.end()) return ProcessResult{1, "no -f"};
+        const fs::path key = utf8ToPath(*(f + 1));
+        std::ofstream(key) << "PRIVATE\n";
+        fs::path pub = key;
+        pub += ".pub";
+        std::ofstream(pub) << "ssh-ed25519 AAAAfakekey gitz deploy key\n";
+        return ProcessResult{0, ""};
+    };
+    return runner;
+}
+
+TEST(cli_deploy_key_flow) {
+    OctoWorkspace o;
+    HttpResponse created;
+    created.status = 201;
+    created.body = R"({"id":5,"title":"gitz@testbox","read_only":true})";
+    o.http.routes["POST " + kApi + "/repos/octo/tool/keys"] = created;
+    o.http.routes[kApi + "/meta"] = ok(R"({"ssh_keys":["ssh-ed25519 AAAAhost1","ssh-rsa AAAAhost2"]})");
+    const fs::path home = o.tmp.path / "home";
+    std::map<std::string, std::string> env = {{"HOME", pathToUtf8(home)}, {"GITHUB_TOKEN", "t0ken"}};
+
+    // Dry run: nothing created, nothing sent.
+    FakeRunner runner = keygenRunner();
+    auto r = runCli({"deploy-key", "tool", "--dry-run"}, o.ws, &o.http, env, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "Dry run"));
+    CHECK(contains(r.out, "gitz-deploy-octo-tool"));
+    CHECK(runner.calls.empty());
+    CHECK(!fs::exists(home));
+
+    // Without a token it stops before making anything.
+    r = runCli({"deploy-key", "octo/tool"}, o.ws, &o.http, {{"HOME", pathToUtf8(home)}}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "needs a GitHub token"));
+    CHECK(runner.calls.empty());
+
+    r = runCli({"deploy-key", "octo/tool"}, o.ws, &o.http, env, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(runner.calls.size(), std::size_t{1});
+    if (!runner.calls.empty()) {
+        CHECK(contains(runner.calls[0].argv[3], "ed25519"));
+        CHECK(std::ranges::find(runner.calls[0].argv, std::string("-N")) != runner.calls[0].argv.end());
+    }
+    std::string posted = "{}";
+    for (std::size_t i = 0; i < o.http.requestedMethods.size(); ++i) {
+        if (o.http.requestedMethods[i] == "POST") posted = o.http.requestedBodies[i];
+    }
+    const auto body = nlohmann::json::parse(posted);
+    CHECK_EQ(body.value("title", std::string{}), std::string("gitz@testbox"));
+    CHECK_EQ(body.value("key", std::string{}), std::string("ssh-ed25519 AAAAfakekey gitz deploy key"));
+    CHECK(body.value("read_only", false));
+    const std::string config = readFile(home / ".ssh" / "config");
+    CHECK(contains(config, "Host github.com-octo-tool\n  HostName github.com"));
+    CHECK(contains(config, "gitz-deploy-octo-tool"));
+    const std::string known = readFile(home / ".ssh" / "known_hosts");
+    CHECK_EQ(known, std::string("github.com ssh-ed25519 AAAAhost1\ngithub.com ssh-rsa AAAAhost2\n"));
+    CHECK(contains(r.out, "git clone git@github.com-octo-tool:octo/tool.git"));
+#ifndef _WIN32
+    CHECK((fs::status(home / ".ssh" / "config").permissions() & fs::perms::group_all) == fs::perms::none);
+#endif
+
+    // Running it again reuses the key and does not duplicate config lines.
+    runner.calls.clear();
+    r = runCli({"deploy-key", "octo/tool", "--write"}, o.ws, &o.http, env, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(runner.calls.empty());
+    CHECK(contains(r.out, "exists, reused"));
+    CHECK(contains(r.out, "already has Host"));
+    CHECK(contains(r.out, "already has github.com's keys"));
+    CHECK_EQ(readFile(home / ".ssh" / "config"), config);
+    CHECK_EQ(readFile(home / ".ssh" / "known_hosts"), known);
+    bool sawWrite = false;
+    for (const auto& b : o.http.requestedBodies) {
+        if (contains(b, "\"read_only\":false")) sawWrite = true;
+    }
+    CHECK(sawWrite);
+
+    // When the repository already has this key, nothing is posted again.
+    o.http.routes[kApi + "/repos/octo/tool/keys?per_page=100"] =
+        ok(R"([{"id":5,"title":"gitz@testbox","key":"ssh-ed25519 AAAAfakekey","read_only":true}])");
+    const auto posts = std::ranges::count(o.http.requestedMethods, std::string("POST"));
+    r = runCli({"deploy-key", "octo/tool", "--write"}, o.ws, &o.http, env, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "already has this key"));
+    CHECK(contains(r.err, "cannot change that"));
+    CHECK_EQ(std::ranges::count(o.http.requestedMethods, std::string("POST")), posts);
+
+    // GitHub refuses: the error is shown and the ssh config is not touched.
+    o.http.routes.erase("POST " + kApi + "/repos/octo/tool/keys");
+    r = runCli({"deploy-key", "octo/other", "--ssh-config", "cfg"}, o.ws, &o.http, env, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "Administration"));
+    CHECK(!fs::exists(o.ws / "cfg"));
+
+    CHECK_EQ(runCli({"deploy-key"}, o.ws, &o.http, env, &runner).code, kExitUsage);
+    CHECK_EQ(runCli({"deploy-key", "octo/../x"}, o.ws, &o.http, env, &runner).code, kExitUsage);
+    CHECK_EQ(runCli({"deploy-key", "octo/tool", "--type", "dsa"}, o.ws, &o.http, env, &runner).code, kExitUsage);
+}
+
+// ---------------------------------------------------- real git, local only --
+
+bool haveGit() {
+    auto runner = makeDefaultProcessRunner();
+    auto r = runner->run({"git", "--version"}, fs::current_path());
+    return r && r->exitCode == 0;
+}
+
+// Runs git and returns its output; records a failure when it does not exit 0.
+std::string git(const fs::path& cwd, std::vector<std::string> args) {
+    auto runner = makeDefaultProcessRunner();
+    args.insert(args.begin(), "git");
+    auto r = runner->run(args, cwd);
+    if (!r || r->exitCode != 0) {
+        testFailed(__FILE__, __LINE__, "git " + args[1] + " failed: " + (r ? r->output : r.error()));
+        return {};
+    }
+    return r->output;
+}
+
+// Throwaway "remote" repositories: bare repos under <tmp>/remote, reachable
+// as https://github.test/octo/NAME.git through a url.insteadOf rule in a
+// private git config, so nothing leaves this machine.
+struct LocalRemotes {
+    TempDir tmp;
+    fs::path remote, work;
+    explicit LocalRemotes(const std::vector<std::string>& names) {
+        remote = tmp.path / "remote";
+        work = tmp.path / "seed";
+        fs::create_directories(remote);
+        const fs::path cfg = tmp.path / "gitconfig";
+        std::ofstream(cfg) << "[url \"" << pathToUtf8(remote).c_str() << "/\"]\n\tinsteadOf = https://github.test/octo/\n"
+                           << "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+                           << "[init]\n\tdefaultBranch = main\n[pull]\n\trebase = false\n";
+#ifndef _WIN32
+        setenv("GIT_CONFIG_GLOBAL", pathToUtf8(cfg).c_str(), 1);
+        setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+#endif
+        for (const auto& n : names) {
+            git(remote, {"init", "--bare", "-q", n + ".git"});
+            const fs::path seed = work / n;
+            fs::create_directories(seed);
+            git(seed, {"init", "-q"});
+            std::ofstream(seed / "shared.txt") << "v1\n";
+            git(seed, {"add", "."});
+            git(seed, {"commit", "-q", "-m", "first"});
+            git(seed, {"push", "-q", pathToUtf8(remote / (n + ".git")), "HEAD:main"});
+        }
+    }
+    void pushChange(const std::string& name, const std::string& text) {
+        const fs::path seed = work / name;
+        std::ofstream(seed / "shared.txt") << text;
+        git(seed, {"commit", "-q", "-am", "change"});
+        git(seed, {"push", "-q", pathToUtf8(remote / (name + ".git")), "HEAD:main"});
+    }
+    ~LocalRemotes() {
+#ifndef _WIN32
+        unsetenv("GIT_CONFIG_GLOBAL");
+        unsetenv("GIT_CONFIG_NOSYSTEM");
+#endif
+    }
+};
+
+TEST(git_clone_pull_check_end_to_end) {
+#ifdef _WIN32
+    std::cout << "  (skipped on Windows)\n";
+    return;
+#else
+    if (!haveGit()) {
+        std::cout << "  (git not installed, skipped)\n";
+        return;
+    }
+    LocalRemotes remotes({"alpha", "beta", "gamma"});
+    const fs::path base = remotes.tmp.path;
+    std::ofstream(base / "list.txt") << "public  https://github.test/octo/alpha.git\n"
+                                        "private https://github.test/octo/beta.git\n"
+                                        "https://github.test/octo/gamma.git\n";
+    FakeHttp http;  // no network: every command works from list.txt
+    runCli({"init", "ws"}, base, &http);
+    const fs::path ws = base / "ws";
+
+    auto r = runCli({"clone", "--from", "../list.txt"}, ws, &http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "Cloned 3 repositories, 0 failed"));
+    CHECK(fs::is_regular_file(ws / "repos" / "beta" / "shared.txt"));
+    r = runCli({"clone", "--from", "../list.txt"}, ws, &http);
+    CHECK(contains(r.out, "Cloned 0 repositories, 0 failed (3 already present)"));
+
+    // A new commit upstream, a conflicting local edit in beta, gamma removed.
+    remotes.pushChange("alpha", "v2\n");
+    remotes.pushChange("beta", "v2\n");
+    std::ofstream(ws / "repos" / "beta" / "shared.txt") << "local edit\n";
+    fs::remove_all(ws / "repos" / "gamma");
+    r = runCli({"pull", "--from", "../list.txt"}, ws, &http);
+    CHECK_EQ(r.code, kExitError);
+    const std::string report = readFile(ws / ".gitz" / "reports" / "pull.txt");
+    CHECK(contains(report, "[OK]      alpha"));
+    CHECK(contains(report, "Fast-forward"));
+    CHECK(contains(report, "[FAILED]  beta"));
+    CHECK(contains(report, "local changes"));
+    CHECK(contains(report, "[MISSING] gamma"));
+    CHECK_EQ(readFile(ws / "repos" / "alpha" / "shared.txt"), std::string("v2\n"));
+
+    // check: OK, MISSING, REMOTE_MISMATCH, NOT_A_GIT_REPO, EXTRA.
+    // (Still under the insteadOf prefix, so nothing ever tries the network.)
+    git(ws / "repos" / "beta", {"remote", "set-url", "origin", "https://github.test/octo/renamed.git"});
+    fs::create_directories(ws / "repos" / "gamma");  // plain folder
+    git(ws / "repos", {"clone", "-q", "https://github.test/octo/alpha.git", "stray"});
+    r = runCli({"check", "--from", "../list.txt", "--strict"}, ws, &http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.out, "[OK]              alpha https://github.test/octo/alpha.git"));
+    CHECK(contains(r.out, "[REMOTE_MISMATCH] beta"));
+    CHECK(contains(r.out, "[NOT_A_GIT_REPO]  gamma"));
+    CHECK(contains(r.out, "[EXTRA] stray remote: https://github.test/octo/alpha.git"));
+
+    // pull --all walks every repository, without a list.
+    remotes.pushChange("alpha", "v3\n");
+    r = runCli({"pull", "--all", "--no-report"}, ws, &http);
+    CHECK(contains(r.out, "[OK]") && contains(r.out, "stray"));
+    CHECK_EQ(readFile(ws / "repos" / "alpha" / "shared.txt"), std::string("v3\n"));
+    CHECK_EQ(readFile(ws / "repos" / "stray" / "shared.txt"), std::string("v3\n"));
+#endif
 }
 
 // ------------------------------------------------------------------- main --

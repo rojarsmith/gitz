@@ -1,0 +1,101 @@
+// gitz - working with local clones: clone, pull, check.
+//
+// Each repository in a list maps to one folder, <dir>/<repo name> (a flat
+// layout). git does the work; gitz runs it through
+// ProcessRunner and turns the outcome into one report row per repository.
+#pragma once
+
+#include "github.h"
+#include "runner.h"
+#include "repolist.h"
+
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace gitz {
+
+// One line of a report: "[STATUS] name  detail".
+struct RepoResult {
+    std::string status;  // OK, CLONED, EXISTS, FAILED, MISSING, NOT_A_GIT_REPO, ...
+    std::string name;    // folder name (or path relative to the scanned folder)
+    std::string detail;
+};
+
+using Progress = std::function<void(const RepoResult&)>;
+
+// The folder each repository goes into. Repositories whose name is not a
+// safe folder name, or that share a name with an earlier one in the list
+// (possible with --affiliation), get a skip reason instead.
+struct PlannedRepo {
+    const Repo* repo = nullptr;
+    std::string folder;
+    std::string skipReason;  // non-empty: do not touch
+};
+std::vector<PlannedRepo> planFolders(const std::vector<Repo>& repos);
+
+// True when `dir` holds a git repository (.git folder or file).
+bool isGitRepo(const std::filesystem::path& dir);
+
+struct CloneOptions {
+    std::filesystem::path dir;  // where the folders go (created if missing)
+    CloneProtocol protocol = CloneProtocol::Ssh;
+    bool dryRun = false;
+};
+// Clones every repository whose folder does not exist yet.
+// Rows: CLONED, WOULD_CLONE (dry run), EXISTS, FAILED, SKIPPED.
+std::expected<std::vector<RepoResult>, std::string> cloneRepos(const std::vector<Repo>& repos,
+                                                               const CloneOptions& options,
+                                                               ProcessRunner& runner,
+                                                               const Progress& progress = {});
+
+// Runs "git pull" in every listed repository that has a local folder.
+// Rows: OK, FAILED (with git's reason), NOT_A_GIT_REPO, MISSING, SKIPPED.
+std::expected<std::vector<RepoResult>, std::string> pullRepos(const std::vector<Repo>& repos,
+                                                              const std::filesystem::path& dir,
+                                                              bool ffOnly, ProcessRunner& runner,
+                                                              const Progress& progress = {});
+
+// Finds git repositories anywhere under `root` (not inside .git folders,
+// not following links, not descending into a repository once found).
+std::vector<std::filesystem::path> findGitRepos(const std::filesystem::path& root);
+
+// Runs "git pull" in every repository findGitRepos() finds (no list needed).
+std::expected<std::vector<RepoResult>, std::string> pullAllUnder(const std::filesystem::path& root,
+                                                                 bool ffOnly, ProcessRunner& runner,
+                                                                 const Progress& progress = {});
+
+struct CheckResult {
+    std::vector<RepoResult> rows;    // OK, MISSING, NOT_A_GIT_REPO, NO_REMOTE, REMOTE_MISMATCH, SKIPPED
+    std::vector<RepoResult> extras;  // EXTRA: local git repositories not in the list
+};
+// Compares the list with the folders in `dir` and each clone's origin remote.
+std::expected<CheckResult, std::string> checkRepos(const std::vector<Repo>& repos,
+                                                   const std::filesystem::path& dir,
+                                                   ProcessRunner& runner);
+
+// The origin remote of a clone, or "" when it has none.
+std::expected<std::string, std::string> originUrl(const std::filesystem::path& repoDir,
+                                                  ProcessRunner& runner);
+
+struct LocalFolder {
+    std::string name;
+    bool git = false;
+};
+// The direct sub-folders of `dir` (hidden ones skipped), sorted by name.
+std::vector<LocalFolder> listLocalFolders(const std::filesystem::path& dir);
+
+struct ReportInfo {
+    std::string title;                                         // "GitHub Pull Report"
+    std::vector<std::pair<std::string, std::string>> header;  // "Source list", "…"
+};
+// Plain-text report: header lines, one row per repository, ending with a Summary line.
+std::string formatReport(const ReportInfo& info, const std::vector<RepoResult>& rows,
+                         const std::vector<RepoResult>& extras = {});
+std::string summaryLine(const std::vector<RepoResult>& rows, const std::vector<RepoResult>& extras = {});
+// "[STATUS]  name  detail" with the given column widths.
+std::string formatRow(const RepoResult& row, std::size_t statusWidth, std::size_t nameWidth);
+
+}  // namespace gitz

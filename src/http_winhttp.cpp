@@ -104,7 +104,8 @@ HINTERNET openSession() {
 class WinHttpClient final : public HttpClient {
 public:
     std::expected<HttpResponse, std::string>
-    get(const std::string& url, const std::vector<HttpHeader>& headers) override {
+    send(const std::string& method, const std::string& url, const std::vector<HttpHeader>& headers,
+         const std::string& requestBody) override {
         const std::wstring wurl = utf8ToWide(url);
 
         URL_COMPONENTS parts{};
@@ -127,7 +128,7 @@ public:
         Handle connection(WinHttpConnect(session.h, host.c_str(), parts.nPort, 0));
         if (!connection) return std::unexpected(describeError("WinHttpConnect", GetLastError()));
 
-        Handle request(WinHttpOpenRequest(connection.h, L"GET", path.c_str(), nullptr,
+        Handle request(WinHttpOpenRequest(connection.h, utf8ToWide(method).c_str(), path.c_str(), nullptr,
                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                           secure ? WINHTTP_FLAG_SECURE : 0));
         if (!request) return std::unexpected(describeError("WinHttpOpenRequest", GetLastError()));
@@ -135,9 +136,12 @@ public:
         std::wstring headerBlock;
         for (const auto& h : headers) headerBlock += utf8ToWide(h.name + ": " + h.value + "\r\n");
 
+        LPVOID data = requestBody.empty() ? WINHTTP_NO_REQUEST_DATA
+                                          : const_cast<char*>(requestBody.data());
+        const auto dataSize = static_cast<DWORD>(requestBody.size());
         if (!WinHttpSendRequest(request.h, headerBlock.c_str(),
-                                static_cast<DWORD>(headerBlock.size()), WINHTTP_NO_REQUEST_DATA,
-                                0, 0, 0)) {
+                                static_cast<DWORD>(headerBlock.size()), data, dataSize, dataSize,
+                                0)) {
             return std::unexpected(describeError("WinHttpSendRequest", GetLastError()));
         }
         if (!WinHttpReceiveResponse(request.h, nullptr)) {

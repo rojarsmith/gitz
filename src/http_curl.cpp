@@ -27,7 +27,8 @@ public:
     }
 
     std::expected<HttpResponse, std::string>
-    get(const std::string& url, const std::vector<HttpHeader>& headers) override {
+    send(const std::string& method, const std::string& url, const std::vector<HttpHeader>& headers,
+         const std::string& requestBody) override {
         CURL* curl = curl_easy_init();
         if (!curl) return std::unexpected("curl_easy_init failed");
 
@@ -52,6 +53,16 @@ public:
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");  // gzip if offered
+        if (method == "POST") {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, requestBody.c_str());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(requestBody.size()));
+        } else if (method != "GET") {
+            curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+            if (!requestBody.empty()) {
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, requestBody.c_str());
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(requestBody.size()));
+            }
+        }
         for (const char* var : {"CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
             if (const char* ca = std::getenv(var); ca && *ca) {
                 curl_easy_setopt(curl, CURLOPT_CAINFO, ca);

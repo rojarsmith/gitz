@@ -33,11 +33,18 @@ class HttpClient {
 public:
     virtual ~HttpClient() = default;
 
-    // Performs a GET request. Returns the response for any HTTP status
-    // (including 4xx/5xx); returns an error string only when no response could
-    // be obtained (DNS, TLS, connection, proxy problems).
+    // Performs a request (method is "GET", "POST", ...; body may be empty).
+    // Returns the response for any HTTP status (including 4xx/5xx); returns an
+    // error string only when no response could be obtained (DNS, TLS,
+    // connection, proxy problems).
     virtual std::expected<HttpResponse, std::string>
-    get(const std::string& url, const std::vector<HttpHeader>& headers) = 0;
+    send(const std::string& method, const std::string& url, const std::vector<HttpHeader>& headers,
+         const std::string& body) = 0;
+
+    std::expected<HttpResponse, std::string> get(const std::string& url,
+                                                 const std::vector<HttpHeader>& headers) {
+        return send("GET", url, headers, {});
+    }
 };
 
 // Creates the platform's default client.
