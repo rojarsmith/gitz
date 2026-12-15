@@ -3,6 +3,7 @@
 #include "http.h"
 #include "utf8.h"
 
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <sstream>

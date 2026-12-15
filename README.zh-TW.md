@@ -80,6 +80,10 @@ ctest --preset linux-debug
 
 程式在 `build/linux-debug/gitz`。另有 `linux-release`，以及開 AddressSanitizer/UBSan 的 `linux-asan`。
 
+### GitHub Actions
+
+`.github/workflows/build.yml` 會在 GitHub 上編譯 Linux x64、Windows x64（MSVC）、macOS Apple Silicon 和 macOS Intel 版，每個平台都跑單元測試。推送 tag 時會自動執行，也可以在 Actions 頁面手動執行（Run workflow，可填 tag、分支或 commit）。編好的檔案（例如 `gitz-1.0.0-macos-arm64.tar.gz`）在那次執行頁面的 Artifacts 底下。macOS 版用的是 macOS 內建的 libcurl，需要 macOS 14 以上。
+
 ## 3. 試用
 
 以下用 Windows 的路徑示範，Linux 把 `gitz.exe` 換成 `gitz` 即可。先把建好的程式放進 PATH，或直接打完整路徑。

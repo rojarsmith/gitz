@@ -1,0 +1,136 @@
+# Builds gitz for every supported platform when a tag is pushed (for example
+# 1.0.0), or by hand from the Actions tab. Each build runs the unit tests and
+# uploads a zip / tar.gz as a workflow artifact. It does not publish a release.
+name: build
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag, branch or commit to build (empty: the branch you run it from)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: windows-x64
+            os: windows-2022
+          - platform: macos-arm64
+            os: macos-15
+            arch: arm64
+          - platform: macos-x64
+            os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Package name
+        shell: bash
+        env:
+          REF_NAME: ${{ inputs.ref || github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version="$(printf '%s' "$REF_NAME" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "PACKAGE=gitz-${version}-${PLATFORM}" >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------------- Linux
+      - name: Install libcurl (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev ninja-build
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      # --------------------------------------------------------------- Windows
+      - name: Configure (Windows, MSVC x64)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64
+
+      # ----------------------------------------------------------------- macOS
+      # Link the libcurl that ships with macOS (from the SDK), not a Homebrew
+      # one, so the program runs on a Mac without Homebrew.
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sdk="$(xcrun --show-sdk-path)"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCURL_NO_CURL_CMAKE=ON \
+            -DCURL_INCLUDE_DIR="$sdk/usr/include" \
+            -DCURL_LIBRARY="$sdk/usr/lib/libcurl.tbd"
+
+      # ------------------------------------------------------------- all of them
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Unit tests
+        shell: bash
+        run: |
+          if [ -f build/Release/gitz_tests.exe ]; then
+            build/Release/gitz_tests.exe
+          else
+            build/gitz_tests
+          fi
+
+      - name: Package (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/pkg
+          cp build/gitz dist/pkg/gitz
+          strip dist/pkg/gitz
+          dist/pkg/gitz --version
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L dist/pkg/gitz
+            if otool -L dist/pkg/gitz | grep -E '/opt/homebrew|/usr/local'; then
+              echo "gitz links a library outside macOS itself" >&2
+              exit 1
+            fi
+          fi
+          cp README.md README.zh-TW.md dist/pkg/
+          tar -C dist/pkg -czf "dist/${PACKAGE}.tar.gz" .
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pkg | Out-Null
+          Copy-Item build/Release/gitz.exe dist/pkg/
+          & dist/pkg/gitz.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item README.md, README.zh-TW.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$env:PACKAGE.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/${{ env.PACKAGE }}.*
+          if-no-files-found: error

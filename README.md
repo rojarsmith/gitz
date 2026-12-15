@@ -80,6 +80,10 @@ ctest --preset linux-debug
 
 The program is at `build/linux-debug/gitz`. There is also `linux-release`, and `linux-asan` with AddressSanitizer/UBSan.
 
+### GitHub Actions
+
+`.github/workflows/build.yml` builds gitz on GitHub for Linux x64, Windows x64 (MSVC), macOS Apple Silicon and macOS Intel, and runs the unit tests on each. It runs when a tag is pushed, or by hand from the Actions tab (Run workflow, with an optional tag, branch or commit). The packages, such as `gitz-1.0.0-macos-arm64.tar.gz`, are on the run's page under Artifacts. The macOS builds use the libcurl that comes with macOS and need macOS 14 or later.
+
 ## 3. Trying it out
 
 The examples use Windows paths; on Linux use `gitz` instead of `gitz.exe`. Put the built program on your PATH, or type its full path.
