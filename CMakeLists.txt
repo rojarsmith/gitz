@@ -9,6 +9,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # for VS Code IntelliSense / clangd
 
 option(GITZ_BUILD_TESTS "Build the unit tests" ON)
+option(GITZ_ALLOW_32BIT "Allow a 32-bit build (gitz is 64-bit by default)" OFF)
+
+# 64-bit by default: stop early if the compiler targets 32-bit.
+if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT GITZ_ALLOW_32BIT)
+    message(FATAL_ERROR
+        "gitz is built as 64-bit by default, but this compiler targets 32-bit.\n"
+        "Use an x64 toolchain: Visual Studio 'x64 Native Tools' / Developer PowerShell "
+        "(or cmake -A x64), MSYS2 UCRT64 instead of MINGW32. "
+        "To build 32-bit anyway, pass -DGITZ_ALLOW_32BIT=ON.")
+endif()
+math(EXPR GITZ_BITS "${CMAKE_SIZEOF_VOID_P} * 8")
+message(STATUS "gitz: ${GITZ_BITS}-bit build for ${CMAKE_SYSTEM_NAME} (${CMAKE_SYSTEM_PROCESSOR})")
 option(GITZ_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang only)" OFF)
 
 # ---------------------------------------------------------------- core lib --

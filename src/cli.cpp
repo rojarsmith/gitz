@@ -111,6 +111,29 @@ TokenInfo findToken(const Environment& env) {
     return {};
 }
 
+// e.g. "windows x64, 64-bit"
+std::string buildTarget() {
+#if defined(_WIN32)
+    const char* os = "windows";
+#elif defined(__APPLE__)
+    const char* os = "macos";
+#elif defined(__linux__)
+    const char* os = "linux";
+#else
+    const char* os = "unknown-os";
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+    const char* cpu = "x64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    const char* cpu = "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    const char* cpu = "x86";
+#else
+    const char* cpu = "unknown-cpu";
+#endif
+    return std::format("{} {}, {}-bit", os, cpu, sizeof(void*) * 8);
+}
+
 std::string dateOnly(const std::string& iso) { return iso.size() >= 10 ? iso.substr(0, 10) : iso; }
 
 int fail(std::ostream& err, const std::string& message) {
@@ -332,7 +355,7 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
         return args.empty() ? kExitUsage : kExitOk;
     }
     if (args[0] == "--version" || args[0] == "version") {
-        out << "gitz " << kVersion << "\n";
+        out << "gitz " << kVersion << " (" << buildTarget() << ")\n";
         return kExitOk;
     }
     if (std::ranges::find(args, "--help") != args.end() || std::ranges::find(args, "-h") != args.end()) {
