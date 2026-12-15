@@ -44,7 +44,11 @@ EnvBlock makeEnv(const std::vector<std::pair<std::string, std::string>>& extra) 
         for (const auto& [k, v] : extra) replaced = replaced || k == name;
         if (!replaced) block.strings.push_back(entry);
     }
-    for (const auto& [k, v] : extra) block.strings.push_back(k + "=" + v);
+    for (std::size_t i = 0; i < extra.size(); ++i) {
+        bool overridden = false;  // a later entry with the same name wins
+        for (std::size_t j = i + 1; j < extra.size(); ++j) overridden = overridden || extra[j].first == extra[i].first;
+        if (!overridden) block.strings.push_back(extra[i].first + "=" + extra[i].second);
+    }
     for (auto& s : block.strings) block.pointers.push_back(s.data());
     block.pointers.push_back(nullptr);
     return block;

@@ -858,9 +858,9 @@ TEST(process_default_runner_env_and_stdin_windows) {
     RunOptions o;
     o.noStdin = true;
     o.env = {{"GITZ_TEST_A", "one two"}, {"gitz_test_b", "x"}, {"GITZ_TEST_B", "y"}};
-    auto r = runner->run({"cmd", "/c", "echo", "%GITZ_TEST_A%^|%GITZ_TEST_B%"}, fs::current_path(), o);
+    auto r = runner->run({"cmd", "/c", "echo", "%GITZ_TEST_A%+%GITZ_TEST_B%"}, fs::current_path(), o);
     CHECK(r.has_value());
-    if (r) CHECK(contains(r->output, "one two|y"));
+    if (r) CHECK_EQ(r->output, std::string("one two+y\r\n"));
     // findstr copies its stdin; with the null device it ends at once.
     r = runner->run({"findstr", "^"}, fs::current_path(), o);
     CHECK(r.has_value());
@@ -888,10 +888,11 @@ TEST(process_default_runner_env_and_stdin_posix) {
     TempDir tmp;
     RunOptions o;
     o.noStdin = true;  // cat sees end-of-file at once instead of waiting for the keyboard
-    o.env = {{"GITZ_TEST_A", "one two"}, {"HOME", "/gitz-test-home"}};
-    auto r = runner->run({"sh", "-c", "cat; echo \"$GITZ_TEST_A|$HOME|${PATH:+path}\""}, tmp.path, o);
+    o.env = {{"GITZ_TEST_A", "one two"}, {"HOME", "/gitz-test-home"}, {"GITZ_TEST_B", "x"}, {"GITZ_TEST_B", "y"}};
+    auto r = runner->run({"sh", "-c", "cat; echo \"$GITZ_TEST_A|$HOME|${PATH:+path}|$GITZ_TEST_B\"; env | grep -c ^GITZ_TEST_B="},
+                         tmp.path, o);
     CHECK(r.has_value());
-    if (r) CHECK_EQ(r->output, std::string("one two|/gitz-test-home|path\n"));
+    if (r) CHECK_EQ(r->output, std::string("one two|/gitz-test-home|path|y\n1\n"));
 }
 
 // Many runs at once from different threads: a slow child must not hold

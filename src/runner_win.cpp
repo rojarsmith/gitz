@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <format>
 #include <mutex>
 #include <string>
@@ -45,8 +46,12 @@ bool sameName(const std::wstring& a, const std::wstring& b) {
 // This process's environment block with `extra` added (names compared
 // without case, as Windows does).
 std::wstring makeEnvBlock(const std::vector<std::pair<std::string, std::string>>& extra) {
-    std::vector<std::pair<std::wstring, std::wstring>> add;
-    for (const auto& [k, v] : extra) add.push_back({utf8ToWide(k), utf8ToWide(v)});
+    std::vector<std::pair<std::wstring, std::wstring>> add;  // a later entry with the same name wins
+    for (const auto& [k, v] : extra) {
+        std::wstring name = utf8ToWide(k);
+        std::erase_if(add, [&](const auto& e) { return sameName(e.first, name); });
+        add.push_back({std::move(name), utf8ToWide(v)});
+    }
     std::wstring block;
     if (wchar_t* env = GetEnvironmentStringsW()) {
         for (const wchar_t* p = env; *p; p += wcslen(p) + 1) {
