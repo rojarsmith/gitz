@@ -1,42 +1,44 @@
 # gitz
 
-gitz 是管理「一整個資料夾的 git repo」的命令列工具，用 C++23 寫成，用 CMake 建置，可在 VS Code 裡除錯。
+**English** | [繁體中文](README.zh-TW.md)
 
-目前有兩個功能：
+gitz is a command-line tool for managing a folder full of git repositories. It is written in C++23, builds with CMake, and can be debugged in VS Code.
 
-| 指令 | 做什麼 |
+It currently has two features:
+
+| Command | What it does |
 | --- | --- |
-| `gitz init [資料夾] --owner <帳號>` | 把資料夾初始化成 gitz 工作區 |
-| `gitz list [帳號]` | 列出某個 GitHub 使用者或組織的**所有** repo（自動翻頁） |
+| `gitz init [DIR] --owner <account>` | Turns a folder into a gitz workspace |
+| `gitz list [ACCOUNT]` | Lists **every** repository of a GitHub user or organization (follows pagination) |
 
-## 1. 需要的工具
+## 1. Requirements
 
-| 平台 | 編譯器 | 其他 |
+| Platform | Compiler | Other |
 | --- | --- | --- |
-| Windows 11 | Visual Studio 2022 17.4 以上（或 VS 2026）的 C++ 桌面開發工作負載；或 MSYS2 UCRT64 的 g++ 13 以上 | CMake 3.25 以上、Ninja（VS 已內建） |
-| Linux | g++ 13 以上，或 clang 19 以上 | CMake 3.25 以上、Ninja、libcurl 開發套件（Ubuntu：`sudo apt install libcurl4-openssl-dev`） |
+| Windows 11 | Visual Studio 2022 17.4+ (or VS 2026) with the "Desktop development with C++" workload, or MSYS2 UCRT64 g++ 13+ | CMake 3.25+, Ninja (bundled with Visual Studio) |
+| Linux | g++ 13+ or clang 19+ | CMake 3.25+, Ninja, libcurl development package (Ubuntu: `sudo apt install libcurl4-openssl-dev`) |
 
-預設建置 64 位元（x64）。CMake 偵測到 32 位元編譯器會直接停下並說明原因，例如在 MSYS2 的 MINGW32 終端機或 x86 的 Developer Prompt 裡。真的要 32 位元版，加上 `-DGITZ_ALLOW_32BIT=ON`。`gitz --version` 會顯示目前是幾位元，例如 `gitz 0.1.0 (windows x64, 64-bit)`。
+Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` shows the target, for example `gitz 0.1.0 (windows x64, 64-bit)`.
 
-不需要另外下載任何函式庫：
+Nothing else needs to be downloaded:
 
-- Windows 用系統內建的 WinHTTP 連網。
-- JSON 用 [nlohmann/json 3.11.3](https://github.com/nlohmann/json)（MIT），單一標頭檔已放在 `third_party/nlohmann/`。
+- On Windows, networking uses the built-in WinHTTP.
+- JSON uses [nlohmann/json 3.11.3](https://github.com/nlohmann/json) (MIT), included as a single header in `third_party/nlohmann/`.
 
-為什麼是 C++23：錯誤處理全部用 `std::expected`，這是 C++23 才有的。上面列的編譯器都支援。clang 18 搭配 GCC 13 的標準函式庫時看不到 `std::expected`，所以 clang 要 19 以上。
+Why C++23: all error handling uses `std::expected`, which is new in C++23. Every compiler listed above supports it. clang 18 with GCC 13's standard library does not provide `std::expected`, which is why clang must be 19 or later.
 
-## 2. 建置
+## 2. Building
 
-### Windows：VS Code（建議）
+### Windows: VS Code (recommended)
 
-1. 安裝 VS Code 擴充套件 **C/C++** 和 **CMake Tools**（打開專案時 VS Code 會提示）。
-2. 用 VS Code 開啟 gitz 資料夾。
-3. 狀態列選 Configure Preset：`Windows MSVC Debug`（或 `Windows MinGW-w64 Debug`）。
-4. 按 `F7`（或狀態列的 Build）建置。
+1. Install the VS Code extensions **C/C++** and **CMake Tools** (VS Code suggests them when you open the folder).
+2. Open the gitz folder in VS Code.
+3. In the status bar, choose the configure preset `Windows MSVC Debug` (or `Windows MinGW-w64 Debug`).
+4. Press `F7` (or Build in the status bar).
 
-### Windows：命令列
+### Windows: command line
 
-在「Developer PowerShell for VS」裡：
+In "Developer PowerShell for VS":
 
 ```powershell
 cmake --preset windows-msvc-debug
@@ -44,18 +46,18 @@ cmake --build --preset windows-msvc-debug
 ctest --preset windows-msvc-debug
 ```
 
-產出的程式在 `build\windows-msvc-debug\gitz.exe`。
+The program is at `build\windows-msvc-debug\gitz.exe`.
 
-不想開 Developer PowerShell，也可以讓 CMake 自己找 Visual Studio：
+Without a Developer PowerShell, you can let CMake find Visual Studio itself:
 
 ```powershell
 cmake -S . -B build\vs -A x64
 cmake --build build\vs --config Debug
 ```
 
-這時程式在 `build\vs\Debug\gitz.exe`。
+The program is then at `build\vs\Debug\gitz.exe`.
 
-MSYS2 UCRT64 終端機（g++）：
+In an MSYS2 UCRT64 terminal (g++):
 
 ```bash
 cmake --preset windows-mingw-debug
@@ -70,29 +72,29 @@ cmake --build --preset linux-debug
 ctest --preset linux-debug
 ```
 
-程式在 `build/linux-debug/gitz`。另有 `linux-release`，以及開 AddressSanitizer/UBSan 的 `linux-asan`。
+The program is at `build/linux-debug/gitz`. There is also `linux-release`, and `linux-asan` with AddressSanitizer/UBSan.
 
-## 3. 試用
+## 3. Trying it out
 
-以下用 Windows 的路徑示範，Linux 把 `gitz.exe` 換成 `gitz` 即可。先把建好的程式放進 PATH，或直接打完整路徑。
+The examples use Windows paths; on Linux use `gitz` instead of `gitz.exe`. Put the built program on your PATH, or type its full path.
 
-### 3.1 初始化工作區
+### 3.1 Initialize a workspace
 
 ```powershell
 gitz init D:\work\my-repos --owner rojarsmith
 ```
 
-會建立：
+This creates:
 
 ```
 D:\work\my-repos\
   .gitz\
-    config.json     工作區設定
-    cache\          存放 gitz list --save 的清單
-  repos\            之後 clone 的 repo 放這裡（下一步功能會用到）
+    config.json     workspace settings
+    cache\          lists saved by gitz list --save
+  repos\            clones will go here (used by the next features)
 ```
 
-`config.json` 內容：
+`config.json`:
 
 ```json
 {
@@ -107,27 +109,27 @@ D:\work\my-repos\
 }
 ```
 
-其他選項：
+Other options:
 
-- 不給資料夾就初始化目前所在的資料夾。
-- `--name` 改工作區名稱（預設用資料夾名）。
-- `--repos-dir` 改 clone 存放位置。
-- `--api-url` 給 GitHub Enterprise 用。
+- Without a folder, the current folder is initialized.
+- `--name` sets the workspace name (default: the folder name).
+- `--repos-dir` changes where clones go.
+- `--api-url` is for GitHub Enterprise.
 
-同一個資料夾初始化兩次會報錯，不會蓋掉原本的設定。在另一個工作區裡面再建工作區也會報錯。
+Initializing the same folder twice is an error, so existing settings are never overwritten. Creating a workspace inside another workspace is also an error.
 
-### 3.2 列出帳號的所有 repo
+### 3.2 List every repository of an account
 
 ```powershell
 cd D:\work\my-repos
-gitz list                  # 用工作區的 --owner
-gitz list torvalds         # 指定任何使用者
-gitz list microsoft        # 組織也可以，會自動翻頁拿到全部
+gitz list                  # uses the workspace's --owner
+gitz list torvalds         # any user
+gitz list microsoft        # organizations work too; all pages are fetched
 ```
 
-在工作區裡任何子資料夾執行都可以，gitz 會往上層找 `.gitz\config.json`，跟 git 找 `.git` 一樣。也可以用 `-C <資料夾>` 指定位置。
+It works from any sub-folder of the workspace: gitz walks up looking for `.gitz\config.json`, the way git looks for `.git`. You can also point at a workspace with `-C <dir>`.
 
-輸出範例：
+Example output:
 
 ```
 GitHub user rojarsmith (no token, public repositories only)
@@ -140,84 +142,84 @@ old-thing  public      -         2021-03-02  fork, archived
 GitHub API requests left this hour: 57
 ```
 
-選項：
+Options:
 
-| 選項 | 作用 |
+| Option | Effect |
 | --- | --- |
-| `--json` | 輸出 JSON 陣列（含 clone_url、ssh_url、預設分支等），方便接其他工具 |
-| `--no-forks` | 不列出 fork |
-| `--no-archived` | 不列出已封存的 |
-| `--save` | 同時存到工作區的 `.gitz\cache\<帳號>.json` |
-| `--no-token` | 就算有設 token 也用匿名方式呼叫 |
+| `--json` | Print a JSON array (with clone_url, ssh_url, default branch, and more) for other tools |
+| `--no-forks` | Hide forks |
+| `--no-archived` | Hide archived repositories |
+| `--save` | Also save the list to the workspace as `.gitz\cache\<account>.json` |
+| `--no-token` | Call the API anonymously even when a token is set |
 
-### 3.3 Token（可不設）
+### 3.3 Token (optional)
 
-沒有 token 時只看得到公開 repo，而且 GitHub 一小時只給同一個 IP 60 次請求。設了 token 後：
+Without a token, only public repositories are visible, and GitHub allows 60 requests per hour per IP address. With a token:
 
-- 列自己的帳號時，**私有 repo 也會列出**。
-- 列組織時，會包含你有權限看的私有 repo。
-- 一小時上限變 5000 次。
+- Listing your own account **includes your private repositories**.
+- Listing an organization includes the private repositories you can see.
+- The limit rises to 5000 requests per hour.
 
-gitz 依序讀 `GITZ_GITHUB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN` 三個環境變數，用第一個有值的。Token 不會寫進任何檔案。
+gitz reads `GITZ_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`, in that order, and uses the first one that is set. The token is never written to any file.
 
 ```powershell
-$env:GITHUB_TOKEN = "<你的 token>"
+$env:GITHUB_TOKEN = "<your token>"
 gitz list rojarsmith
 ```
 
-Token 在 GitHub 的 Settings → Developer settings → Personal access tokens 建立。Fine-grained token 只要給「Metadata: read」，要列私有 repo 就選要讓它看到的 repo。
+Create a token on GitHub under Settings → Developer settings → Personal access tokens. A fine-grained token needs only "Metadata: read"; to list private repositories, give it access to those repositories.
 
-## 4. 在 VS Code 除錯
+## 4. Debugging in VS Code
 
-1. 依第 2 節選好 preset。
-2. 在 `src/github.cpp` 的 `GitHubClient::listRepos` 設中斷點。
-3. 到「執行與偵錯」選一個設定後按 `F5`：
-   - `gitz list (MSVC)`、`gitz init (MSVC)`、`gitz unit tests (MSVC)`
-   - `gitz list (MinGW gdb)`、`gitz init (MinGW gdb)`
-   - `gitz list (Linux gdb)`、`gitz init (Linux gdb)`、`gitz unit tests (Linux gdb)`
-4. 會先自動建置，再問你要查的帳號（預設 `rojarsmith`）或要初始化的資料夾（預設 `build/try-workspace`）。
+1. Choose a preset as in section 2.
+2. Set a breakpoint in `GitHubClient::listRepos` in `src/github.cpp`.
+3. In Run and Debug, pick a configuration and press `F5`:
+   - `gitz list (MSVC)`, `gitz init (MSVC)`, `gitz unit tests (MSVC)`
+   - `gitz list (MinGW gdb)`, `gitz init (MinGW gdb)`
+   - `gitz list (Linux gdb)`, `gitz init (Linux gdb)`, `gitz unit tests (Linux gdb)`
+4. It builds first, then asks for the account to list (default `rojarsmith`) or the folder to initialize (default `build/try-workspace`).
 
-除錯時要用 token：在設好 `GITHUB_TOKEN` 的終端機裡執行 `code .` 開 VS Code，環境變數就會帶進去。
+To debug with a token, start VS Code with `code .` from a terminal where `GITHUB_TOKEN` is set, so the variable is passed through.
 
-單元測試想停在第一個失敗處：在 `tests/tests.cpp` 的 `testFailed()` 設中斷點。只跑部分測試：`gitz_tests list` 只跑名稱含 `list` 的測試，`gitz_tests --list` 列出全部測試名稱。
+To stop at the first failing unit test, set a breakpoint in `testFailed()` in `tests/tests.cpp`. To run only some tests, `gitz_tests list` runs the tests whose names contain `list`; `gitz_tests --list` prints all test names.
 
-## 5. 程式結構
+## 5. Code layout
 
 ```
 src/
-  main.cpp            進入點：接上真正的環境變數、目前資料夾、HTTP
-  cli.h / cli.cpp     指令解析與 init / list 兩個指令
-  workspace.*         工作區建立、往上層尋找、config.json 讀寫
-  github.*            GitHub API：判斷使用者或組織、翻頁、錯誤訊息
-  http.h              HTTP 介面
-  http_winhttp.cpp    Windows 實作（WinHTTP）
-  http_curl.cpp       Linux / macOS 實作（libcurl）
-  http_common.cpp     共用：header 解析
-  utf8.*              UTF-8 與 Windows 寬字元、路徑之間的轉換
-tests/tests.cpp       單元測試（用假的 HTTP，不連網）
-third_party/nlohmann  JSON 函式庫
+  main.cpp            entry point: wires in the real environment, current folder and HTTP
+  cli.h / cli.cpp     argument parsing and the init / list commands
+  workspace.*         creating a workspace, finding it from sub-folders, config.json
+  github.*            GitHub API: user vs. organization, pagination, error messages
+  http.h              HTTP interface
+  http_winhttp.cpp    Windows implementation (WinHTTP)
+  http_curl.cpp       Linux / macOS implementation (libcurl)
+  http_common.cpp     shared header parsing
+  utf8.*              conversions between UTF-8, Windows wide strings and paths
+tests/tests.cpp       unit tests (fake HTTP, no network)
+third_party/nlohmann  JSON library
 ```
 
-`gitz list` 呼叫的 GitHub API：
+GitHub API calls made by `gitz list`:
 
-1. `GET /users/<帳號>`：確認帳號存在，判斷是使用者還是組織。
-2. 有 token 時 `GET /user`：判斷是不是 token 自己的帳號。
-3. 依結果選一個端點，每頁 100 筆，照 `Link` header 的 `rel="next"` 一直翻到最後一頁：
-   - 自己的帳號：`/user/repos?affiliation=owner`（含私有）
-   - 組織：`/orgs/<組織>/repos?type=all`
-   - 其他使用者：`/users/<帳號>/repos?type=owner`
+1. `GET /users/<account>`: checks the account exists and whether it is a user or an organization.
+2. With a token, `GET /user`: checks whether the account is the token's own.
+3. One of these endpoints, 100 per page, following the `Link` header's `rel="next"` to the last page:
+   - your own account: `/user/repos?affiliation=owner` (includes private)
+   - an organization: `/orgs/<org>/repos?type=all`
+   - another user: `/users/<account>/repos?type=owner`
 
-翻頁連結如果指到 API 以外的主機，gitz 會停下來，不會把 token 送出去。
+If a next-page link points anywhere other than the API host, gitz stops rather than send the token there.
 
-## 6. 代理伺服器
+## 6. Proxies
 
-- Windows：預設用系統的 Proxy 設定。有設 `HTTPS_PROXY` 時改用它，`NO_PROXY` 裡的主機和 localhost 不走代理。
-- Linux：libcurl 自己讀 `https_proxy` / `no_proxy`。公司網路若會解開 TLS，可用 `SSL_CERT_FILE` 或 `CURL_CA_BUNDLE` 指定 CA 憑證檔。
+- Windows: uses the system proxy settings by default. When `HTTPS_PROXY` is set, that proxy is used instead, except for hosts in `NO_PROXY` and localhost.
+- Linux: libcurl reads `https_proxy` / `no_proxy` itself. Behind a TLS-inspecting corporate proxy, point `SSL_CERT_FILE` or `CURL_CA_BUNDLE` at the CA certificate file.
 
-## 7. 結束碼
+## 7. Exit codes
 
-| 碼 | 意思 |
+| Code | Meaning |
 | --- | --- |
-| 0 | 成功 |
-| 1 | 執行失敗（帳號不存在、網路錯誤、超過請求上限等） |
-| 2 | 指令或參數寫錯 |
+| 0 | Success |
+| 1 | The command failed (account not found, network error, rate limit, and so on) |
+| 2 | Wrong command or options |
