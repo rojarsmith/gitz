@@ -800,9 +800,17 @@ TEST(process_quote_windows_arg) {
     CHECK_EQ(quoteWindowsArg("plain"), std::string("plain"));
     CHECK_EQ(quoteWindowsArg(""), std::string("\"\""));
     CHECK_EQ(quoteWindowsArg("two words"), std::string("\"two words\""));
-    CHECK_EQ(quoteWindowsArg(R"(say "hi")"), std::string(R"("say \"hi\"")"));
-    CHECK_EQ(quoteWindowsArg(R"(C:\dir with space\)"), std::string(R"("C:\dir with space\\")"));
-    CHECK_EQ(quoteWindowsArg(R"(C:\no\space)"), std::string(R"(C:\no\space)"));
+    // Raw strings stay outside the CHECK macros: MSVC's traditional
+    // preprocessor misreads a backslash before a quote inside a raw string
+    // that is a macro argument.
+    const std::string quoted = R"(say "hi")";
+    const std::string quotedWant = R"("say \"hi\"")";
+    CHECK_EQ(quoteWindowsArg(quoted), quotedWant);
+    const std::string spaced = R"(C:\dir with space\)";
+    const std::string spacedWant = R"("C:\dir with space\\")";
+    CHECK_EQ(quoteWindowsArg(spaced), spacedWant);
+    const std::string plainPath = R"(C:\no\space)";
+    CHECK_EQ(quoteWindowsArg(plainPath), plainPath);
 }
 
 TEST(process_one_line) {

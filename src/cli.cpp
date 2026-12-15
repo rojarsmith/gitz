@@ -1046,13 +1046,13 @@ int cmdDeployKey(std::span<const std::string> rest, const Environment& env, cons
             err << "gitz: warning: could not read GitHub's SSH host keys (" << hostKeys.error()
                 << "); ssh will ask you to confirm " << sshHost << " on first use\n";
         } else {
-            std::string existing;
+            std::string knownText;
             if (fs::exists(knownFile, ec)) {
                 auto t = readTextFile(knownFile);
                 if (!t) return fail(err, t.error());
-                existing = *t;
+                knownText = *t;
             }
-            const auto missing = missingKnownHosts(existing, sshHost, *hostKeys);
+            const auto missing = missingKnownHosts(knownText, sshHost, *hostKeys);
             if (missing.empty()) {
                 out << "known_hosts already has " << sshHost << "'s keys\n";
             } else {
