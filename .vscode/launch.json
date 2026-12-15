@@ -1,0 +1,118 @@
+{
+  // Pick a CMake preset first (status bar or "CMake: Select Configure Preset"),
+  // then choose one of these in Run and Debug and press F5.
+  //   - Windows + Visual Studio compiler  -> the "(MSVC)" entries
+  //   - Windows + MSYS2 MinGW g++/gdb     -> the "(MinGW gdb)" entries
+  //   - Linux                             -> the "(Linux gdb)" entries
+  // Every entry builds first (preLaunchTask) and asks for the account or folder.
+  // A GITHUB_TOKEN set in the environment VS Code was started from is passed through.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "gitz list (MSVC)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz.exe",
+      "args": ["list", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz init (MSVC)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz.exe",
+      "args": ["init", "${input:workspaceDir}", "--owner", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz unit tests (MSVC)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz_tests.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz list (MinGW gdb)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz.exe",
+      "args": ["list", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb.exe",
+      "externalConsole": false,
+      "setupCommands": [{ "text": "-enable-pretty-printing", "ignoreFailures": true }],
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz init (MinGW gdb)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz.exe",
+      "args": ["init", "${input:workspaceDir}", "--owner", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb.exe",
+      "externalConsole": false,
+      "setupCommands": [{ "text": "-enable-pretty-printing", "ignoreFailures": true }],
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz list (Linux gdb)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz",
+      "args": ["list", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "externalConsole": false,
+      "setupCommands": [{ "text": "-enable-pretty-printing", "ignoreFailures": true }],
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz init (Linux gdb)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz",
+      "args": ["init", "${input:workspaceDir}", "--owner", "${input:account}"],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "externalConsole": false,
+      "setupCommands": [{ "text": "-enable-pretty-printing", "ignoreFailures": true }],
+      "preLaunchTask": "CMake: build"
+    },
+    {
+      "name": "gitz unit tests (Linux gdb)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.buildDirectory}/gitz_tests",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "externalConsole": false,
+      "setupCommands": [{ "text": "-enable-pretty-printing", "ignoreFailures": true }],
+      "preLaunchTask": "CMake: build"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "account",
+      "type": "promptString",
+      "description": "GitHub user or organization",
+      "default": "rojarsmith"
+    },
+    {
+      "id": "workspaceDir",
+      "type": "promptString",
+      "description": "Folder to turn into a gitz workspace",
+      "default": "build/try-workspace"
+    }
+  ]
+}

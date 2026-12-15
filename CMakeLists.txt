@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(gitz VERSION 0.1.0 LANGUAGES CXX)
+
+# C++23: std::expected is used for error handling throughout.
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # for VS Code IntelliSense / clangd
+
+option(GITZ_BUILD_TESTS "Build the unit tests" ON)
+option(GITZ_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang only)" OFF)
+
+# ---------------------------------------------------------------- core lib --
+add_library(gitz_core STATIC
+    src/cli.cpp
+    src/github.cpp
+    src/http_common.cpp
+    src/utf8.cpp
+    src/workspace.cpp
+)
+target_include_directories(gitz_core PUBLIC src)
+# nlohmann/json 3.11.3 (MIT), vendored as a single header so no download is needed.
+target_include_directories(gitz_core SYSTEM PUBLIC third_party)
+
+if(MSVC)
+    target_compile_options(gitz_core PUBLIC /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gitz_core PUBLIC _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(gitz_core PUBLIC -Wall -Wextra -Wpedantic)
+endif()
+
+if(GITZ_SANITIZE AND NOT MSVC)
+    target_compile_options(gitz_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(gitz_core PUBLIC -fsanitize=address,undefined)
+endif()
+
+# Platform HTTP backend.
+if(WIN32)
+    target_sources(gitz_core PRIVATE src/http_winhttp.cpp)
+    target_link_libraries(gitz_core PUBLIC winhttp)
+    target_compile_definitions(gitz_core PUBLIC NOMINMAX UNICODE _UNICODE)
+    if(MINGW)
+        # Ship a self-contained exe (no libstdc++/libgcc DLLs needed).
+        target_link_options(gitz_core PUBLIC -static)
+    endif()
+else()
+    find_package(CURL REQUIRED)
+    target_sources(gitz_core PRIVATE src/http_curl.cpp)
+    target_link_libraries(gitz_core PUBLIC CURL::libcurl)
+endif()
+
+# -------------------------------------------------------------------- app --
+add_executable(gitz src/main.cpp)
+target_link_libraries(gitz PRIVATE gitz_core)
+
+# ------------------------------------------------------------------ tests --
+if(GITZ_BUILD_TESTS)
+    enable_testing()
+    add_executable(gitz_tests tests/tests.cpp)
+    target_link_libraries(gitz_tests PRIVATE gitz_core)
+    add_test(NAME gitz_tests COMMAND gitz_tests)
+endif()
