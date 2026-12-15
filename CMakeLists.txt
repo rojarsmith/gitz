@@ -70,6 +70,15 @@ endif()
 add_executable(gitz src/main.cpp)
 target_link_libraries(gitz PRIVATE gitz_core)
 
+# Windows: embed the icon (resources/gitz.ico, made from docs/logo/gitz-logo.svg)
+# and the version shown in the file's Properties.
+if(WIN32)
+    enable_language(RC)
+    set(GITZ_ICON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/gitz.ico")
+    configure_file(resources/gitz.rc.in "${CMAKE_CURRENT_BINARY_DIR}/gitz.rc" @ONLY)
+    target_sources(gitz PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gitz.rc")
+endif()
+
 # ------------------------------------------------------------------ tests --
 if(GITZ_BUILD_TESTS)
     enable_testing()

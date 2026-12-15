@@ -1,6 +1,10 @@
-# gitz
+<p align="center">
+  <img src="docs/logo/gitz-logo-256.png" alt="gitz logo" width="128">
+</p>
 
-[English](README.md) | **繁體中文**
+<h1 align="center">gitz</h1>
+
+<p align="center"><a href="README.md">English</a> | <b>繁體中文</b></p>
 
 gitz 是管理「一整個資料夾的 git repo」的命令列工具，用 C++23 寫成，用 CMake 建置，可在 VS Code 裡除錯。
 
@@ -368,6 +372,8 @@ src/
 tests/tests.cpp       單元測試（假的 HTTP 和假的 git，不連網），外加一個在本機 repo 上
                       用真正 git 跑的測試（Linux / macOS）
 third_party/nlohmann  JSON 函式庫
+docs/logo/            logo：gitz-logo.svg 和各尺寸 PNG（512、256、128、64）
+resources/            Windows 圖示（gitz.ico），以及 exe 圖示和版本資訊用的 gitz.rc.in
 ```
 
 `gitz list` 呼叫的 GitHub API：

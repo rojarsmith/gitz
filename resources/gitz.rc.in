@@ -1,0 +1,28 @@
+// Windows resources for gitz.exe: the program icon and version information.
+// CMake fills in the values between at-signs (see CMakeLists.txt).
+
+1 ICON "@GITZ_ICON_FILE@"
+
+1 VERSIONINFO
+FILEVERSION     @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION  @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEOS          0x40004
+FILETYPE        0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "gitz - manage a workspace of git repositories"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "gitz"
+            VALUE "OriginalFilename", "gitz.exe"
+            VALUE "ProductName", "gitz"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

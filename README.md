@@ -1,6 +1,10 @@
-# gitz
+<p align="center">
+  <img src="docs/logo/gitz-logo-256.png" alt="gitz logo" width="128">
+</p>
 
-**English** | [繁體中文](README.zh-TW.md)
+<h1 align="center">gitz</h1>
+
+<p align="center"><b>English</b> | <a href="README.zh-TW.md">繁體中文</a></p>
 
 gitz is a command-line tool for managing a folder full of git repositories. It is written in C++23, builds with CMake, and can be debugged in VS Code.
 
@@ -368,6 +372,8 @@ src/
 tests/tests.cpp       unit tests (fake HTTP and fake git, no network) and one test with real git
                       on local repositories (Linux / macOS)
 third_party/nlohmann  JSON library
+docs/logo/            the logo: gitz-logo.svg and PNGs (512, 256, 128, 64)
+resources/            Windows icon (gitz.ico) and gitz.rc.in for the exe's icon and version
 ```
 
 GitHub API calls made by `gitz list`:
