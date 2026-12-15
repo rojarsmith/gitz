@@ -36,9 +36,6 @@ jobs:
           - platform: macos-arm64
             os: macos-15
             arch: arm64
-          - platform: macos-x64
-            os: macos-15-intel
-            arch: x86_64
 
     steps:
       - name: Check out
