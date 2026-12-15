@@ -14,7 +14,7 @@ gitz is a command-line tool for managing a folder full of git repositories. It i
 | `gitz config [KEY [VALUE]]` | Shows or changes a workspace setting |
 | `gitz list [ACCOUNT]` | Lists **every** repository of a GitHub user or organization (follows pagination), optionally saves or exports the list |
 | `gitz clone [ACCOUNT]` | Clones every listed repository that is not in the folder yet (`--dry-run` to preview) |
-| `gitz pull [ACCOUNT]` | Runs `git pull` in every listed repository and writes a report; `--all` pulls every git repository under the folder |
+| `gitz pull [ACCOUNT]` | Runs `git pull` in every listed repository and writes a report; `--all` pulls every git repository under the folder; `-j N` pulls up to 12 at the same time |
 | `gitz check [ACCOUNT]` | Compares the list with the folder: missing clones, wrong remotes, extra repositories |
 | `gitz local` | Lists the folders in the repos folder |
 | `gitz deploy-key [OWNER/]REPO` | Gives this computer SSH access to one repository with its own deploy key |
@@ -121,6 +121,7 @@ D:\work\my-repos\
     "default_owner": "rojarsmith"
   },
   "name": "my-repos",
+  "pull_jobs": 1,
   "repos_dir": "repos",
   "version": 1
 }
@@ -207,9 +208,10 @@ gitz config                      # show every setting
 gitz config protocol https       # clone with https URLs instead of ssh
 gitz config affiliation owner,collaborator
 gitz config owner my-org
+gitz config pull-jobs 8          # gitz pull updates 8 repositories at the same time
 ```
 
-Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`. The token is not a setting: it is only read from the environment, never from a file (section 3.10).
+Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-jobs` (1 to 12, default 1; see section 3.6). The token is not a setting: it is only read from the environment, never from a file (section 3.10).
 
 ### 3.4 Where clone, pull and check get the list
 
@@ -252,6 +254,7 @@ gitz pull                  # every listed repository that has a folder
 gitz pull --ff-only        # never create merge commits
 gitz pull --all            # every git repository under the folder, no list needed
 gitz pull --all --dir D:\src
+gitz pull --jobs 8         # 8 repositories at the same time (short: -j 8)
 ```
 
 The report is printed and saved to `.gitz\reports\pull.txt` (`--report FILE` to change, `--no-report` to skip). Statuses: OK, FAILED, NOT_A_GIT_REPO, MISSING (listed but not cloned), SKIPPED. The exit code is 1 when at least one pull FAILED, so a script can tell.
@@ -261,6 +264,7 @@ GitHub Pull Report
 Generated: 2026-12-15T05:49:03Z
 Source list: D:\work\my-repos\.gitz\cache\rojarsmith.json (saved list, 3 entries)
 Target directory: D:\work\my-repos\repos
+Jobs: 1 at a time
 
 [OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +-
 [FAILED] beta  error: Your local changes to the following files would be overwritten by merge: | f.txt | ...
@@ -270,6 +274,19 @@ Summary: 1 FAILED, 2 OK
 ```
 
 `--all` searches sub-folders too, skips symbolic links, and does not look inside a repository it found.
+
+#### Pulling several repositories at the same time
+
+By default gitz pulls one repository at a time. `gitz config pull-jobs N` makes N the workspace default, and `--jobs N` (or `-j N`) sets it for one run and wins over the setting. Both accept 1 to 12; a larger number is lowered to 12 with a message, and 0 or text is an error.
+
+Why 12: GitHub publishes no limit on how many git connections one user may open at once. The figure it does publish for git reads is a recommended maximum of 15 read operations (clone or fetch) per second per repository ([Repository limits](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits)). gitz treats that figure as a limit for the whole run, not per repository, and keeps to 80% of it so it stays clearly inside the range: 15 × 80% = 12. GitHub's limit for API calls (100 requests at once, [REST API rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)) is for the API, not for git, and `gitz pull` makes no API calls when it uses a saved list or `--from`. The default stays 1, as tools such as [Antora](https://docs.antora.org/antora/3.1/playbook/git-fetch-concurrency/) recommend for GitHub.
+
+With more than one job:
+
+- Rows appear in list order (for `--all`, path order) as soon as every row above them is finished, and the report is in the same order as with one job. The report header shows `Jobs: N at a time`.
+- A failing repository never stops the others. Only a problem that affects every repository (for example, git is not installed) stops the run.
+- git and ssh cannot ask questions, because several prompts at once would fight over the keyboard. gitz gives git an empty input, sets `GIT_TERMINAL_PROMPT=0`, and runs ssh with `-o BatchMode=yes`. So use a key in ssh-agent (or one without a passphrase) for ssh URLs, and a credential helper (Git Credential Manager on Windows) for https URLs. A repository that needs a typed password fails with git's message, and gitz suggests `-j 1`.
+- gitz does not change ssh when you chose the ssh command yourself: `GIT_SSH_COMMAND` or `GIT_SSH` in the environment, or `core.sshCommand` in git's settings for that repository.
 
 ### 3.7 Check the folder against the list
 

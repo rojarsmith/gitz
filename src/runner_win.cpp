@@ -8,6 +8,9 @@
 #include <windows.h>
 
 #include <format>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace gitz {
 namespace {
@@ -24,20 +27,78 @@ struct OwnedHandle {
     }
 };
 
+// Serializes "make an inheritable pipe, start the child, close our copy of
+// the write end". CreateProcessW hands every inheritable handle to the child,
+// so without this a child started by another thread could keep this call's
+// write end open and this call would not see end-of-file until that other
+// child exits.
+std::mutex& spawnMutex() {
+    static std::mutex m;
+    return m;
+}
+
+bool sameName(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()),
+                                TRUE) == CSTR_EQUAL;
+}
+
+// This process's environment block with `extra` added (names compared
+// without case, as Windows does).
+std::wstring makeEnvBlock(const std::vector<std::pair<std::string, std::string>>& extra) {
+    std::vector<std::pair<std::wstring, std::wstring>> add;
+    for (const auto& [k, v] : extra) add.push_back({utf8ToWide(k), utf8ToWide(v)});
+    std::wstring block;
+    if (wchar_t* env = GetEnvironmentStringsW()) {
+        for (const wchar_t* p = env; *p; p += wcslen(p) + 1) {
+            const std::wstring entry = p;
+            // Entries like "=C:=C:\dir" start with '='; the name ends at the next one.
+            const auto eq = entry.find(L'=', 1);
+            const std::wstring name = entry.substr(0, eq);
+            bool replaced = false;
+            for (const auto& [k, v] : add) replaced = replaced || sameName(k, name);
+            if (!replaced) {
+                block += entry;
+                block.push_back(L'\0');
+            }
+        }
+        FreeEnvironmentStringsW(env);
+    }
+    for (const auto& [k, v] : add) {
+        block += k + L"=" + v;
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 class WinProcessRunner final : public ProcessRunner {
 public:
+    using ProcessRunner::run;
+
     std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv,
-                                                  const std::filesystem::path& cwd) override {
+                                                  const std::filesystem::path& cwd,
+                                                  const RunOptions& options) override {
         if (argv.empty()) return std::unexpected("no program given");
 
+        std::unique_lock lock(spawnMutex());
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
-        OwnedHandle readEnd, writeEnd;
+        OwnedHandle readEnd, writeEnd, nullIn;
         if (!CreatePipe(&readEnd.h, &writeEnd.h, &sa, 0)) {
             return std::unexpected(std::format("CreatePipe failed (error {})", GetLastError()));
         }
         SetHandleInformation(readEnd.h, HANDLE_FLAG_INHERIT, 0);
+        if (options.noStdin) {
+            nullIn.h = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (nullIn.h == INVALID_HANDLE_VALUE) {
+                nullIn.h = nullptr;
+                return std::unexpected(std::format("cannot open NUL (error {})", GetLastError()));
+            }
+        }
+        std::wstring envBlock;
+        if (!options.env.empty()) envBlock = makeEnvBlock(options.env);
 
         std::string commandLine;
         for (const auto& a : argv) {
@@ -50,14 +111,16 @@ public:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdInput = options.noStdin ? nullIn.h : GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = writeEnd.h;
         si.hStdError = writeEnd.h;
         PROCESS_INFORMATION pi{};
         // lpApplicationName is null so the program is searched on PATH
         // (git.exe, ssh-keygen.exe).
-        if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                            wdir.empty() ? nullptr : wdir.c_str(), &si, &pi)) {
+        const DWORD flags = envBlock.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT;
+        if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, flags,
+                            envBlock.empty() ? nullptr : envBlock.data(), wdir.empty() ? nullptr : wdir.c_str(),
+                            &si, &pi)) {
             const DWORD code = GetLastError();
             if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
                 if (!wdir.empty() && GetFileAttributesW(wdir.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -68,6 +131,8 @@ public:
             return std::unexpected(std::format("cannot run '{}' (Windows error {})", argv[0], code));
         }
         writeEnd.reset();  // so ReadFile sees end-of-file when the child exits
+        nullIn.reset();
+        lock.unlock();
 
         ProcessResult result;
         char buf[4096];

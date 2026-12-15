@@ -51,6 +51,11 @@ if(GITZ_SANITIZE AND NOT MSVC)
     target_link_options(gitz_core PUBLIC -fsanitize=address,undefined)
 endif()
 
+# gitz pull --jobs runs git in several threads.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(gitz_core PUBLIC Threads::Threads)
+
 # Platform HTTP and process backends.
 if(WIN32)
     target_sources(gitz_core PRIVATE src/http_winhttp.cpp src/runner_win.cpp)

@@ -20,6 +20,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -28,9 +30,12 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -182,16 +187,25 @@ std::string userJson(const std::string& login, const std::string& type = "User")
 // ------------------------------------------------------------ fake runner --
 
 // Records every command; `handler` decides the result (default: exit 0).
+// Safe to call from several threads (gitz pull --jobs); `handler` runs
+// outside the lock so parallel calls really overlap.
 struct FakeRunner final : ProcessRunner {
     struct Call {
         std::vector<std::string> argv;
         fs::path cwd;
+        RunOptions options;
     };
+    std::shared_ptr<std::mutex> m = std::make_shared<std::mutex>();  // shared: FakeRunner is returned by value
     std::vector<Call> calls;
     std::function<std::expected<ProcessResult, std::string>(const std::vector<std::string>&, const fs::path&)> handler;
 
-    std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv, const fs::path& cwd) override {
-        calls.push_back({argv, cwd});
+    using ProcessRunner::run;
+    std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv, const fs::path& cwd,
+                                                  const RunOptions& options) override {
+        {
+            std::lock_guard lock(*m);
+            calls.push_back({argv, cwd, options});
+        }
         if (handler) return handler(argv, cwd);
         return ProcessResult{0, ""};
     }
@@ -213,9 +227,10 @@ CliRun runCli(const std::vector<std::string>& args, const fs::path& cwd, FakeHtt
         struct Forward final : ProcessRunner {
             ProcessRunner* target;
             explicit Forward(ProcessRunner* t) : target(t) {}
-            std::expected<ProcessResult, std::string> run(const std::vector<std::string>& a,
-                                                          const fs::path& c) override {
-                return target->run(a, c);
+            using ProcessRunner::run;
+            std::expected<ProcessResult, std::string> run(const std::vector<std::string>& a, const fs::path& c,
+                                                          const RunOptions& o) override {
+                return target->run(a, c, o);
             }
         };
         return std::make_unique<Forward>(runner);
@@ -837,6 +852,20 @@ TEST(process_default_runner_windows) {
         CHECK(contains(r->output, "hello"));
     }
 }
+
+TEST(process_default_runner_env_and_stdin_windows) {
+    auto runner = makeDefaultProcessRunner();
+    RunOptions o;
+    o.noStdin = true;
+    o.env = {{"GITZ_TEST_A", "one two"}, {"gitz_test_b", "x"}, {"GITZ_TEST_B", "y"}};
+    auto r = runner->run({"cmd", "/c", "echo", "%GITZ_TEST_A%^|%GITZ_TEST_B%"}, fs::current_path(), o);
+    CHECK(r.has_value());
+    if (r) CHECK(contains(r->output, "one two|y"));
+    // findstr copies its stdin; with the null device it ends at once.
+    r = runner->run({"findstr", "^"}, fs::current_path(), o);
+    CHECK(r.has_value());
+    if (r) CHECK(r->output.empty());
+}
 #else
 TEST(process_default_runner_posix) {
     auto runner = makeDefaultProcessRunner();
@@ -853,7 +882,73 @@ TEST(process_default_runner_posix) {
     CHECK(r.has_value());
     if (r) CHECK_EQ(r->output, std::string("a;b $HOME `x`\n"));
 }
+
+TEST(process_default_runner_env_and_stdin_posix) {
+    auto runner = makeDefaultProcessRunner();
+    TempDir tmp;
+    RunOptions o;
+    o.noStdin = true;  // cat sees end-of-file at once instead of waiting for the keyboard
+    o.env = {{"GITZ_TEST_A", "one two"}, {"HOME", "/gitz-test-home"}};
+    auto r = runner->run({"sh", "-c", "cat; echo \"$GITZ_TEST_A|$HOME|${PATH:+path}\""}, tmp.path, o);
+    CHECK(r.has_value());
+    if (r) CHECK_EQ(r->output, std::string("one two|/gitz-test-home|path\n"));
+}
+
+// Many runs at once from different threads: a slow child must not hold
+// another run's pipe open (each run sees its own end-of-file promptly).
+TEST(process_default_runner_threads_posix) {
+    auto runner = makeDefaultProcessRunner();
+    TempDir tmp;
+    std::atomic<bool> slowOk{false};
+    std::thread slow([&] {
+        auto r = runner->run({"sh", "-c", "sleep 2; echo slow"}, tmp.path);
+        slowOk = r && r->output == "slow\n";
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::thread> quick;
+    std::atomic<int> good{0};
+    for (int t = 0; t < 8; ++t) {
+        quick.emplace_back([&, t] {
+            for (int i = 0; i < 5; ++i) {
+                auto r = runner->run({"sh", "-c", std::format("echo {}-{}", t, i)}, tmp.path);
+                if (r && r->exitCode == 0 && r->output == std::format("{}-{}\n", t, i)) ++good;
+            }
+        });
+    }
+    for (auto& th : quick) th.join();
+    const auto took = std::chrono::steady_clock::now() - start;
+    CHECK_EQ(good.load(), 40);
+    CHECK(took < std::chrono::milliseconds(1500));  // not waiting for the slow child
+    slow.join();
+    CHECK(slowOk.load());
+}
 #endif
+
+bool haveGit();
+
+TEST(process_default_runner_threads_git) {
+    if (!haveGit()) {
+        std::cout << "  (git not installed, skipped)\n";
+        return;
+    }
+    auto runner = makeDefaultProcessRunner();
+    std::atomic<int> good{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 4; ++i) {
+                RunOptions o;
+                o.noStdin = true;
+                o.env = {{"GIT_TERMINAL_PROMPT", "0"}};
+                auto r = runner->run({"git", "--version"}, fs::current_path(), o);
+                if (r && r->exitCode == 0 && contains(r->output, "git version")) ++good;
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK_EQ(good.load(), 24);
+}
 
 // --------------------------------------------------------------- repo list --
 
@@ -1240,6 +1335,193 @@ TEST(cli_pull_all_finds_nested_repos) {
     CHECK_EQ(runCli({"pull", "--all", "octo", "--dir", "root"}, tmp.path, &http, {}, &runner).code, kExitUsage);
 }
 
+TEST(pull_jobs_clamp) {
+    CHECK_EQ(clampPullJobs(-5), 1);
+    CHECK_EQ(clampPullJobs(0), 1);
+    CHECK_EQ(clampPullJobs(1), 1);
+    CHECK_EQ(clampPullJobs(7), 7);
+    CHECK_EQ(clampPullJobs(12), 12);
+    CHECK_EQ(clampPullJobs(13), kMaxPullJobs);
+    CHECK_EQ(clampPullJobs(1000000), kMaxPullJobs);
+    CHECK_EQ(kMaxPullJobs, 12);  // 80% of GitHub's recommended 15 git reads per second
+}
+
+// Eight repositories pulled four at a time: later ones finish first, one
+// fails, and the output and report still come in list order.
+struct ParallelPullFixture {
+    TempDir tmp;
+    FakeHttp http;
+    FakeRunner runner;
+    std::atomic<int> running{0};
+    std::atomic<int> maxRunning{0};
+    ParallelPullFixture() {
+        runCli({"init", "ws"}, tmp.path, &http);
+        std::ofstream list(tmp.path / "list.txt");
+        for (int i = 1; i <= 8; ++i) {
+            list << std::format("https://github.com/octo/r{}.git\n", i);
+            fs::create_directories(tmp.path / "ws" / "repos" / std::format("r{}", i) / ".git");
+        }
+        list << "https://github.com/octo/r9.git\n";  // no folder: MISSING
+        list.close();
+        runner.handler = [this](const std::vector<std::string>& argv,
+                                const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+            const std::string name = pathToUtf8(cwd.filename());
+            if (argv.size() > 1 && argv[1] == "config") {
+                if (name == "r2") return ProcessResult{0, "ssh -i ~/.ssh/r2-key\n"};
+                return ProcessResult{1, ""};  // not set
+            }
+            const int now = ++running;
+            int seen = maxRunning.load();
+            while (now > seen && !maxRunning.compare_exchange_weak(seen, now)) {
+            }
+            const int index = name.back() - '0';
+            std::this_thread::sleep_for(std::chrono::milliseconds(20 * (9 - index)));
+            --running;
+            if (name == "r3") {
+                return ProcessResult{1, "git@github.com: Permission denied (publickey).\n"
+                                        "fatal: Could not read from remote repository.\n"};
+            }
+            return ProcessResult{0, "Already up to date.\n"};
+        };
+    }
+    fs::path ws() const { return tmp.path / "ws"; }
+};
+
+TEST(cli_pull_jobs_parallel_keeps_order) {
+    ParallelPullFixture f;
+    auto r = runCli({"pull", "--from", "../list.txt", "--jobs", "4"}, f.ws(), &f.http, {}, &f.runner);
+    CHECK_EQ(r.code, kExitError);  // r3 failed
+    CHECK(contains(r.out, "Pulling 9 repositories, up to 4 at a time ..."));
+    CHECK(f.maxRunning.load() > 1);
+    CHECK(f.maxRunning.load() <= 4);
+    // Every repository was pulled even though r3 failed.
+    std::size_t pulls = 0;
+    for (const auto& c : f.runner.calls) pulls += c.argv.size() > 1 && c.argv[1] == "pull";
+    CHECK_EQ(pulls, std::size_t{8});
+
+    // Rows in list order, on screen and in the report.
+    const std::string report = readFile(f.ws() / ".gitz" / "reports" / "pull.txt");
+    CHECK(contains(report, "Jobs: 4 at a time"));
+    std::size_t lastOut = 0, lastReport = 0;
+    for (int i = 1; i <= 9; ++i) {
+        const std::string name = std::format(" r{} ", i);
+        const auto o = r.out.find(name), p = report.find(name);
+        CHECK(o != std::string::npos && o > lastOut);
+        CHECK(p != std::string::npos && p > lastReport);
+        lastOut = o;
+        lastReport = p;
+    }
+    CHECK(contains(report, "[FAILED]  r3 git@github.com: Permission denied (publickey). | fatal: Could not read"));
+    CHECK(contains(r.err, "add your SSH key") || contains(r.err, "Add your SSH key"));
+    CHECK(contains(report, "[MISSING] r9"));
+    CHECK(contains(report, "Summary: 1 FAILED, 1 MISSING, 7 OK"));
+    CHECK(!contains(r.out, "Pulling r1 ..."));  // no per-repository start lines in parallel
+
+    // No prompts: empty stdin, GIT_TERMINAL_PROMPT=0, ssh in batch mode
+    // except where the repository chose its own ssh command.
+    for (const auto& c : f.runner.calls) {
+        if (c.argv.size() < 2 || c.argv[1] != "pull") continue;
+        CHECK(c.options.noStdin);
+        auto has = [&](const std::string& k, const std::string& v) {
+            return std::ranges::find(c.options.env, std::pair<std::string, std::string>{k, v}) != c.options.env.end();
+        };
+        CHECK(has("GIT_TERMINAL_PROMPT", "0"));
+        const bool r2 = c.cwd.filename() == "r2";
+        CHECK_EQ(has("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"), !r2);
+    }
+}
+
+TEST(cli_pull_jobs_options_and_config) {
+    ParallelPullFixture f;
+    // GIT_SSH_COMMAND (or GIT_SSH) set by the user: gitz leaves ssh alone.
+    auto r = runCli({"pull", "--from", "../list.txt", "-j", "3", "--no-report"}, f.ws(), &f.http,
+                    {{"GIT_SSH_COMMAND", "ssh -i mykey"}}, &f.runner);
+    CHECK(contains(r.out, "up to 3 at a time"));
+    for (const auto& c : f.runner.calls) {
+        CHECK(c.argv.size() > 1 && c.argv[1] == "pull");  // no core.sshCommand lookups
+        for (const auto& [k, v] : c.options.env) CHECK(k != "GIT_SSH_COMMAND");
+    }
+
+    // Above the cap: lowered to 12, with a message.
+    r = runCli({"pull", "--from", "../list.txt", "--jobs", "50", "--no-report"}, f.ws(), &f.http, {}, &f.runner);
+    CHECK(contains(r.err, "--jobs 50 is above the limit of 12"));
+    CHECK(contains(r.out, "up to 12 at a time"));
+    CHECK(f.maxRunning.load() <= 12);
+    r = runCli({"pull", "--from", "../list.txt", "--jobs=99999999999999999999", "--no-report"}, f.ws(), &f.http, {},
+               &f.runner);
+    CHECK(contains(r.out, "up to 12 at a time"));
+
+    for (const char* bad : {"0", "-1", "abc", "2x", "1.5", "+3"}) {
+        CHECK_EQ(runCli({"pull", "--from", "../list.txt", "--jobs", bad}, f.ws(), &f.http, {}, &f.runner).code,
+                 kExitUsage);
+    }
+    CHECK_EQ(runCli({"pull", "--jobs"}, f.ws(), &f.http, {}, &f.runner).code, kExitUsage);
+    CHECK_EQ(runCli({"pull", "-j", "2", "--jobs", "2"}, f.ws(), &f.http, {}, &f.runner).code, kExitUsage);
+
+    // The workspace setting, and --jobs overriding it.
+    r = runCli({"config"}, f.ws(), &f.http);
+    CHECK(contains(r.out, "pull-jobs    1"));
+    r = runCli({"config", "pull-jobs", "6"}, f.ws(), &f.http);
+    CHECK_EQ(r.out, std::string("pull-jobs = 6\n"));
+    CHECK(contains(readFile(f.ws() / ".gitz" / "config.json"), "\"pull_jobs\": 6"));
+    CHECK_EQ(runCli({"config", "pull-jobs"}, f.ws(), &f.http).out, std::string("6\n"));
+    r = runCli({"pull", "--from", "../list.txt", "--no-report"}, f.ws(), &f.http, {}, &f.runner);
+    CHECK(contains(r.out, "up to 6 at a time"));
+    r = runCli({"pull", "--from", "../list.txt", "--no-report", "-j", "1"}, f.ws(), &f.http, {}, &f.runner);
+    CHECK(contains(r.out, "Pulling r1 ..."));  // one at a time: today's output
+    CHECK(!contains(r.out, "at a time"));
+    CHECK(!contains(r.err, "ssh-agent"));  // prompts still work with one job
+    r = runCli({"config", "pull-jobs", "40"}, f.ws(), &f.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.err, "pull-jobs 40 is above the limit of 12"));
+    CHECK_EQ(r.out, std::string("pull-jobs = 12\n"));
+    CHECK_EQ(runCli({"config", "pull-jobs", "none"}, f.ws(), &f.http).code, kExitUsage);
+    CHECK_EQ(runCli({"config", "pull-jobs", "0"}, f.ws(), &f.http).code, kExitUsage);
+
+    // A hand-edited config above the cap is lowered when used; a wrong type is an error.
+    std::string cfg = readFile(f.ws() / ".gitz" / "config.json");
+    cfg.replace(cfg.find("\"pull_jobs\": 12"), 15, "\"pull_jobs\": 30");
+    std::ofstream(f.ws() / ".gitz" / "config.json", std::ios::binary) << cfg;
+    r = runCli({"pull", "--from", "../list.txt", "--no-report"}, f.ws(), &f.http, {}, &f.runner);
+    CHECK(contains(r.err, "above the limit of 12"));
+    CHECK(contains(r.out, "up to 12 at a time"));
+    cfg.replace(cfg.find("\"pull_jobs\": 30"), 15, "\"pull_jobs\": \"8\"");
+    std::ofstream(f.ws() / ".gitz" / "config.json", std::ios::binary) << cfg;
+    r = runCli({"config"}, f.ws(), &f.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "pull_jobs must be a whole number"));
+}
+
+TEST(cli_pull_all_parallel) {
+    TempDir tmp;
+    for (const char* d : {"a/.git", "b/.git", "group/c/.git", "group/d/.git"}) fs::create_directories(tmp.path / "root" / d);
+    FakeHttp http;
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>& argv,
+                        const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+        if (argv[1] == "config") return ProcessResult{1, ""};
+        std::this_thread::sleep_for(std::chrono::milliseconds(cwd.filename() == "a" ? 60 : 5));
+        return ProcessResult{0, "Already up to date.\n"};
+    };
+    auto r = runCli({"pull", "--all", "--dir", "root", "--jobs", "4"}, tmp.path, &http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "Pulling 4 repositories, up to 4 at a time"));
+    const auto a = r.out.find(" a Already"), b = r.out.find(" b Already"), c = r.out.find(" group/c Already"),
+               d = r.out.find(" group/d Already");
+    CHECK(a != std::string::npos && a < b && b < c && c < d && d != std::string::npos);
+}
+
+TEST(cli_pull_parallel_stops_when_git_is_missing) {
+    ParallelPullFixture f;
+    FakeRunner noGit;
+    noGit.handler = [](const std::vector<std::string>&, const fs::path&) -> std::expected<ProcessResult, std::string> {
+        return std::unexpected("'git' was not found on PATH");
+    };
+    auto r = runCli({"pull", "--from", "../list.txt", "--jobs", "4"}, f.ws(), &f.http, {}, &noGit);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "'git' was not found on PATH"));
+}
+
 TEST(cli_check_statuses_and_strict) {
     OctoWorkspace o;
     for (const char* d : {"alpha/.git", "beta/.git", "stray/.git", "notes"}) fs::create_directories(o.ws / "repos" / d);
@@ -1488,6 +1770,18 @@ TEST(git_clone_pull_check_end_to_end) {
     CHECK(contains(report, "local changes"));
     CHECK(contains(report, "[MISSING] gamma"));
     CHECK_EQ(readFile(ws / "repos" / "alpha" / "shared.txt"), std::string("v2\n"));
+
+    // The same pull four at a time gives the same rows in the same order.
+    remotes.pushChange("alpha", "v2b\n");
+    r = runCli({"pull", "--from", "../list.txt", "--jobs", "4"}, ws, &http);
+    CHECK_EQ(r.code, kExitError);
+    const std::string parallelReport = readFile(ws / ".gitz" / "reports" / "pull.txt");
+    CHECK(contains(parallelReport, "Jobs: 4 at a time"));
+    CHECK(contains(parallelReport, "[OK]      alpha"));
+    CHECK(contains(parallelReport, "[FAILED]  beta"));
+    CHECK(contains(parallelReport, "[MISSING] gamma"));
+    CHECK(parallelReport.find("alpha") < parallelReport.find("] beta"));
+    CHECK_EQ(readFile(ws / "repos" / "alpha" / "shared.txt"), std::string("v2b\n"));
 
     // check: OK, MISSING, REMOTE_MISMATCH, NOT_A_GIT_REPO, EXTRA.
     // (Still under the insteadOf prefix, so nothing ever tries the network.)

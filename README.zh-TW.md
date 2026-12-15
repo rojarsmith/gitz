@@ -14,7 +14,7 @@ gitz 是管理「一整個資料夾的 git repo」的命令列工具，用 C++23
 | `gitz config [設定名稱 [值]]` | 查看或修改工作區設定 |
 | `gitz list [帳號]` | 列出某個 GitHub 使用者或組織的**所有** repo（自動翻頁），可另存或匯出清單 |
 | `gitz clone [帳號]` | 把清單上還沒在資料夾裡的 repo 全部 clone 下來（`--dry-run` 先看會做什麼） |
-| `gitz pull [帳號]` | 在清單上每個 repo 執行 `git pull` 並寫報告；`--all` 則 pull 資料夾底下所有 git repo |
+| `gitz pull [帳號]` | 在清單上每個 repo 執行 `git pull` 並寫報告；`--all` 則 pull 資料夾底下所有 git repo；`-j N` 最多同時 pull 12 個 |
 | `gitz check [帳號]` | 比對清單和資料夾：缺少的 clone、remote 不對、多出來的 repo |
 | `gitz local` | 列出 repos 資料夾裡的資料夾 |
 | `gitz deploy-key [擁有者/]REPO` | 用專屬的 deploy key 讓這台電腦可以用 SSH 存取某一個 repo |
@@ -121,6 +121,7 @@ D:\work\my-repos\
     "default_owner": "rojarsmith"
   },
   "name": "my-repos",
+  "pull_jobs": 1,
   "repos_dir": "repos",
   "version": 1
 }
@@ -207,9 +208,10 @@ gitz config                      # 顯示所有設定
 gitz config protocol https       # clone 改用 https URL，不用 ssh
 gitz config affiliation owner,collaborator
 gitz config owner my-org
+gitz config pull-jobs 8          # gitz pull 同時更新 8 個 repo
 ```
 
-設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`。Token 不是設定：只從環境變數讀，不從任何檔案讀（見 3.10）。
+設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`、`pull-jobs`（1 到 12，預設 1，見 3.6）。Token 不是設定：只從環境變數讀，不從任何檔案讀（見 3.10）。
 
 ### 3.4 clone、pull、check 的清單從哪裡來
 
@@ -252,6 +254,7 @@ gitz pull                  # 清單上每個已經有資料夾的 repo
 gitz pull --ff-only        # 只快轉，不產生 merge commit
 gitz pull --all            # 資料夾底下所有 git repo，不需要清單
 gitz pull --all --dir D:\src
+gitz pull --jobs 8         # 同時 pull 8 個 repo（簡寫 -j 8）
 ```
 
 報告會印出來，也存到 `.gitz\reports\pull.txt`（`--report 檔案` 改位置，`--no-report` 不存）。狀態有：OK、FAILED、NOT_A_GIT_REPO、MISSING（在清單上但還沒 clone）、SKIPPED。只要有一個 pull 失敗，結束碼就是 1，腳本可以據此判斷。
@@ -261,6 +264,7 @@ GitHub Pull Report
 Generated: 2026-12-15T05:49:03Z
 Source list: D:\work\my-repos\.gitz\cache\rojarsmith.json (saved list, 3 entries)
 Target directory: D:\work\my-repos\repos
+Jobs: 1 at a time
 
 [OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +-
 [FAILED] beta  error: Your local changes to the following files would be overwritten by merge: | f.txt | ...
@@ -270,6 +274,19 @@ Summary: 1 FAILED, 2 OK
 ```
 
 `--all` 也會找子資料夾，略過符號連結，找到 repo 後不再往它裡面找。
+
+#### 同時 pull 多個 repo
+
+預設一次 pull 一個 repo。`gitz config pull-jobs N` 把 N 設成這個工作區的預設，`--jobs N`（或 `-j N`）只對這一次有效，而且優先於設定。兩者都接受 1 到 12；超過 12 會降成 12 並印出提示，0 或非數字是錯誤。
+
+為什麼是 12：GitHub 沒有公布一個使用者同時能開幾條 git 連線。它公布的 git 讀取數字是每個 repo 每秒最多 15 次讀取（clone 或 fetch）的建議上限（[Repository limits](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits)）。gitz 把這個數字當成整次執行的上限，而不是每個 repo 各自的上限，再取 80%，確保明顯留在範圍內：15 × 80% = 12。GitHub 的 API 上限（同時 100 個請求，[REST API rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)）是針對 API，不是 git；用存好的清單或 `--from` 時，`gitz pull` 完全不呼叫 API。預設維持 1，和 [Antora](https://docs.antora.org/antora/3.1/playbook/git-fetch-concurrency/) 等工具對 GitHub 的建議一致。
+
+多於一個 job 時：
+
+- 每一列在它上面的列都完成後就照清單順序顯示（`--all` 依路徑順序），報告的順序和一次一個時相同。報告開頭會多一行 `Jobs: N at a time`。
+- 一個 repo 失敗不會讓其他 repo 停下。只有影響全部 repo 的問題（例如沒裝 git）才會中止。
+- git 和 ssh 不能發問，因為好幾個提示同時出現會搶鍵盤。gitz 給 git 空的輸入、設定 `GIT_TERMINAL_PROMPT=0`，並用 `-o BatchMode=yes` 執行 ssh。所以 ssh URL 請用放在 ssh-agent 裡（或沒有 passphrase）的金鑰，https URL 請用 credential helper（Windows 上是 Git Credential Manager）。需要手動輸入密碼的 repo 會失敗並顯示 git 的訊息，gitz 會建議改用 `-j 1`。
+- 你自己指定了 ssh 指令時 gitz 不會改動：環境變數 `GIT_SSH_COMMAND` 或 `GIT_SSH`，或該 repo 的 git 設定 `core.sshCommand`。
 
 ### 3.7 比對資料夾和清單
 

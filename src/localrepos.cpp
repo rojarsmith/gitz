@@ -5,9 +5,13 @@
 #include "workspace.h"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -49,16 +53,109 @@ bool isDirectory(const fs::path& p) {
     return fs::is_directory(p, ec);
 }
 
-std::expected<RepoResult, std::string> pullOne(const fs::path& repoDir, const std::string& name, bool ffOnly,
-                                               ProcessRunner& runner) {
+std::string trimmed(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+}
+
+std::expected<RepoResult, std::string> pullOne(const fs::path& repoDir, const std::string& name,
+                                               const PullOptions& options, bool parallel, ProcessRunner& runner) {
+    RunOptions run;
+    if (parallel) {
+        run.noStdin = true;
+        run.env.emplace_back("GIT_TERMINAL_PROMPT", "0");
+        if (options.batchSsh) {
+            // Respect an ssh command the repository (or the user's git config) already chose.
+            auto cfg = runner.run({"git", "config", "--get", "core.sshCommand"}, repoDir);
+            if (!cfg) return std::unexpected(cfg.error());
+            if (cfg->exitCode != 0 || trimmed(cfg->output).empty()) {
+                run.env.emplace_back("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+            }
+        }
+    }
     std::vector<std::string> argv = {"git", "pull"};
-    if (ffOnly) argv.push_back("--ff-only");
-    auto r = runner.run(argv, repoDir);
+    if (options.ffOnly) argv.push_back("--ff-only");
+    auto r = runner.run(argv, repoDir, run);
     if (!r) return std::unexpected(r.error());
     std::string detail = oneLine(r->output);
     if (r->exitCode == 0) return RepoResult{"OK", name, detail.empty() ? "done" : detail};
     if (detail.empty()) detail = std::format("git pull exited with code {}", r->exitCode);
     return RepoResult{"FAILED", name, detail};
+}
+
+// One row of a pull: either already decided (MISSING, SKIPPED, ...) or a
+// folder to run git pull in.
+struct PullTask {
+    fs::path dir;
+    std::string name;
+    std::optional<RepoResult> decided;
+};
+
+std::expected<std::vector<RepoResult>, std::string> runPulls(const std::vector<PullTask>& tasks,
+                                                             const PullOptions& options, ProcessRunner& runner,
+                                                             const Progress& progress) {
+    const int jobs = clampPullJobs(options.jobs);
+    std::vector<RepoResult> rows(tasks.size());
+
+    if (jobs == 1) {
+        for (std::size_t i = 0; i < tasks.size(); ++i) {
+            const PullTask& t = tasks[i];
+            if (t.decided) {
+                rows[i] = *t.decided;
+            } else {
+                report(progress, {"PULLING", t.name, ""});
+                auto r = pullOne(t.dir, t.name, options, false, runner);
+                if (!r) return std::unexpected(r.error());
+                rows[i] = std::move(*r);
+            }
+            report(progress, rows[i]);
+        }
+        return rows;
+    }
+
+    // Several at a time. Results are handed to `progress` in list order: a
+    // finished row waits until every row before it has finished too.
+    std::mutex m;
+    std::vector<bool> done(tasks.size(), false);
+    std::size_t nextToReport = 0;
+    std::optional<std::string> fatal;  // git could not be started at all
+    std::atomic<std::size_t> nextTask{0};
+    std::atomic<bool> stop{false};
+
+    auto publish = [&](std::size_t i, RepoResult row) {
+        std::lock_guard lock(m);
+        rows[i] = std::move(row);
+        done[i] = true;
+        while (nextToReport < tasks.size() && done[nextToReport]) report(progress, rows[nextToReport++]);
+    };
+    auto worker = [&] {
+        for (;;) {
+            const std::size_t i = nextTask.fetch_add(1);
+            if (i >= tasks.size() || stop) return;
+            const PullTask& t = tasks[i];
+            if (t.decided) {
+                publish(i, *t.decided);
+                continue;
+            }
+            auto r = pullOne(t.dir, t.name, options, true, runner);
+            if (!r) {
+                std::lock_guard lock(m);
+                if (!fatal) fatal = r.error();
+                stop = true;
+                return;
+            }
+            publish(i, std::move(*r));
+        }
+    };
+
+    const auto toPull = static_cast<std::size_t>(std::ranges::count_if(tasks, [](const PullTask& t) { return !t.decided; }));
+    const std::size_t threads = std::max<std::size_t>(1, std::min<std::size_t>(static_cast<std::size_t>(jobs), toPull));
+    std::vector<std::thread> pool;
+    pool.reserve(threads);
+    for (std::size_t n = 0; n < threads; ++n) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+    if (fatal) return std::unexpected(*fatal);
+    return rows;
 }
 
 }  // namespace
@@ -106,29 +203,29 @@ std::expected<std::vector<RepoResult>, std::string> cloneRepos(const std::vector
     return rows;
 }
 
+int clampPullJobs(long long requested) {
+    if (requested < 1) return 1;
+    if (requested > kMaxPullJobs) return kMaxPullJobs;
+    return static_cast<int>(requested);
+}
+
 std::expected<std::vector<RepoResult>, std::string> pullRepos(const std::vector<Repo>& repos,
-                                                              const fs::path& dir, bool ffOnly,
+                                                              const fs::path& dir, const PullOptions& options,
                                                               ProcessRunner& runner, const Progress& progress) {
-    std::vector<RepoResult> rows;
+    std::vector<PullTask> tasks;
     for (const PlannedRepo& p : planFolders(repos)) {
         const fs::path repoDir = dir / utf8ToPath(p.folder);
-        RepoResult row;
+        PullTask t{repoDir, p.folder, std::nullopt};
         if (!p.skipReason.empty()) {
-            row = {"SKIPPED", p.repo->name, p.skipReason};
+            t.decided = RepoResult{"SKIPPED", p.repo->name, p.skipReason};
         } else if (!isDirectory(repoDir)) {
-            row = {"MISSING", p.folder, "no local folder, nothing to pull"};
+            t.decided = RepoResult{"MISSING", p.folder, "no local folder, nothing to pull"};
         } else if (!isGitRepo(repoDir)) {
-            row = {"NOT_A_GIT_REPO", p.folder, "folder exists but is not a git repository"};
-        } else {
-            report(progress, {"PULLING", p.folder, ""});
-            auto r = pullOne(repoDir, p.folder, ffOnly, runner);
-            if (!r) return std::unexpected(r.error());
-            row = std::move(*r);
+            t.decided = RepoResult{"NOT_A_GIT_REPO", p.folder, "folder exists but is not a git repository"};
         }
-        report(progress, row);
-        rows.push_back(std::move(row));
+        tasks.push_back(std::move(t));
     }
-    return rows;
+    return runPulls(tasks, options, runner, progress);
 }
 
 std::vector<fs::path> findGitRepos(const fs::path& root) {
@@ -157,20 +254,16 @@ std::vector<fs::path> findGitRepos(const fs::path& root) {
     return found;
 }
 
-std::expected<std::vector<RepoResult>, std::string> pullAllUnder(const fs::path& root, bool ffOnly,
+std::expected<std::vector<RepoResult>, std::string> pullAllUnder(const fs::path& root, const PullOptions& options,
                                                                  ProcessRunner& runner, const Progress& progress) {
-    std::vector<RepoResult> rows;
+    std::vector<PullTask> tasks;
     for (const fs::path& repoDir : findGitRepos(root)) {
         const fs::path rel = repoDir.lexically_relative(root);
         std::string name = pathToUtf8(rel == "." || rel.empty() ? repoDir.filename() : rel);
         std::ranges::replace(name, '\\', '/');
-        report(progress, {"PULLING", name, ""});
-        auto r = pullOne(repoDir, name, ffOnly, runner);
-        if (!r) return std::unexpected(r.error());
-        report(progress, *r);
-        rows.push_back(std::move(*r));
+        tasks.push_back({repoDir, std::move(name), std::nullopt});
     }
-    return rows;
+    return runPulls(tasks, options, runner, progress);
 }
 
 std::expected<std::string, std::string> originUrl(const fs::path& repoDir, ProcessRunner& runner) {

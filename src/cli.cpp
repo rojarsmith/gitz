@@ -32,7 +32,7 @@ Usage:
       --api-url URL                  GitHub API URL (default: https://api.github.com)
 
   gitz config [KEY [VALUE]]        Show or change a workspace setting
-      keys: name, owner, repos-dir, api-url, affiliation, protocol
+      keys: name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs
 
   gitz list [ACCOUNT] [options]    List every repository of a GitHub user or organization
       ACCOUNT                        Defaults to the workspace's owner
@@ -56,6 +56,8 @@ Usage:
       --all                          Pull every git repository found under the folder instead
                                      (searches sub-folders; no list needed)
       --ff-only                      Only fast-forward (never create a merge commit)
+      -j, --jobs N                   Pull N repositories at the same time, 1-12
+                                     (default: workspace setting pull-jobs, or 1)
 
   gitz check [ACCOUNT] [options]   Compare the list with the folder: MISSING, NOT_A_GIT_REPO,
                                    NO_REMOTE, REMOTE_MISMATCH, and EXTRA local repositories
@@ -668,6 +670,23 @@ int writeReport(const SyncCommon& c, const fs::path& cwd, const std::optional<Wo
     return kExitOk;
 }
 
+// A --jobs / pull-jobs value: a whole number of at least 1. Values above
+// kMaxPullJobs are lowered to it, with a message saying so.
+std::expected<int, int> parseJobs(const std::string& text, const std::string& what, std::ostream& err) {
+    const bool digits = !text.empty() && std::ranges::all_of(text, [](char ch) { return ch >= '0' && ch <= '9'; });
+    if (!digits || text.find_first_not_of('0') == std::string::npos) {
+        return std::unexpected(usage(err, what + " must be a number from 1 to " + std::to_string(kMaxPullJobs)));
+    }
+    // Long strings of digits are simply "too many"; no need to parse them.
+    const long long n = text.size() > 9 ? kMaxPullJobs + 1LL : std::stoll(text);
+    if (n > kMaxPullJobs) {
+        err << "gitz: " << what << " " << text << " is above the limit of " << kMaxPullJobs
+            << " (80% of GitHub's recommended maximum of 15 git reads per second); using " << kMaxPullJobs << "\n";
+        return kMaxPullJobs;
+    }
+    return static_cast<int>(n);
+}
+
 std::size_t countStatus(const std::vector<RepoResult>& rows, const std::string& status) {
     return static_cast<std::size_t>(std::ranges::count(rows, status, &RepoResult::status));
 }
@@ -726,6 +745,11 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     Args a(rest);
     const bool all = a.flag("--all");
     const bool ffOnly = a.flag("--ff-only");
+    auto jobsLong = a.option("--jobs");
+    if (!jobsLong) return usage(err, jobsLong.error().message);
+    auto jobsShort = a.option("-j");
+    if (!jobsShort) return usage(err, jobsShort.error().message);
+    if (*jobsLong && *jobsShort) return usage(err, "use either -j or --jobs, not both");
     auto common = readSyncCommon(a, true);
     if (!common) return usage(err, common.error().message);
     auto pos = a.positionals(1);
@@ -744,6 +768,24 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     std::error_code ec;
     if (!fs::is_directory(*dir, ec)) return fail(err, "folder not found: " + pathToUtf8(*dir));
 
+    PullOptions options;
+    options.ffOnly = ffOnly;
+    if (const auto& given = *jobsLong ? *jobsLong : *jobsShort) {
+        auto jobs = parseJobs(*given, *jobsLong ? "--jobs" : "-j", err);
+        if (!jobs) return jobs.error();
+        options.jobs = *jobs;
+    } else if (ws) {
+        if (ws->config.pullJobs > kMaxPullJobs) {
+            err << "gitz: pull-jobs " << ws->config.pullJobs << " in the workspace config is above the limit of "
+                << kMaxPullJobs << "; using " << kMaxPullJobs << "\n";
+        }
+        options.jobs = clampPullJobs(ws->config.pullJobs);
+    }
+    // An ssh command the user chose wins over gitz's BatchMode default.
+    for (const char* var : {"GIT_SSH_COMMAND", "GIT_SSH"}) {
+        if (auto v = env.getenv(var); v && !v->empty()) options.batchSsh = false;
+    }
+
     ReportInfo info{"GitHub Pull Report", {}};
     std::expected<std::vector<RepoResult>, std::string> rows;
     auto runner = env.makeRunner();
@@ -751,21 +793,42 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
         if (row.status == "PULLING") out << "Pulling " << row.name << " ..." << std::endl;
         else out << formatRow(row, 14, 0) << std::endl;
     };
+    auto startLine = [&](const auto& countRepos) {
+        if (options.jobs > 1) {
+            out << std::format("Pulling {} repositories, up to {} at a time ...", countRepos(), options.jobs)
+                << std::endl;
+        }
+    };
+    const std::string jobsText =
+        options.jobs > 1 ? std::format("{} at a time", options.jobs) : std::string{"1 at a time"};
     if (all) {
         info.header.push_back({"Source list", "every git repository under the folder (--all)"});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
-        rows = pullAllUnder(*dir, ffOnly, *runner, progress);
+        info.header.push_back({"Jobs", jobsText});
+        startLine([&] { return findGitRepos(*dir).size(); });
+        rows = pullAllUnder(*dir, options, *runner, progress);
     } else {
         auto src = loadSource(*common, env, cwd, ws, "pull", err);
         if (!src) return src.error();
         info.header.push_back({"Source list", src->description});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
-        rows = pullRepos(src->repos, *dir, ffOnly, *runner, progress);
+        info.header.push_back({"Jobs", jobsText});
+        startLine([&] { return src->repos.size(); });
+        rows = pullRepos(src->repos, *dir, options, *runner, progress);
     }
     if (!rows) return fail(err, rows.error());
 
     const std::string report = formatReport(info, *rows);
     out << "\n" << summaryLine(*rows) << "\n";
+    if (options.jobs > 1 && std::ranges::any_of(*rows, [](const RepoResult& row) {
+            return row.status == "FAILED" &&
+                   (row.detail.find("Permission denied") != std::string::npos ||
+                    row.detail.find("Host key verification failed") != std::string::npos ||
+                    row.detail.find("terminal prompts disabled") != std::string::npos);
+        })) {
+        err << "gitz: with more than one job, git and ssh cannot ask for a password or passphrase. Add your SSH key\n"
+               "      to ssh-agent (or store HTTPS credentials in a credential helper), or pull with -j 1.\n";
+    }
     if (int rc = writeReport(*common, cwd, ws, "pull.txt", report, out, err); rc != kExitOk) return rc;
     return countStatus(*rows, "FAILED") ? kExitError : kExitOk;
 }
@@ -880,12 +943,26 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
     if (pos->empty()) {
         out << "Workspace: " << pathToUtf8(ws.root) << "\n";
         for (const auto& k : keys) out << std::format("  {:<12} {}\n", k.name, k.value->empty() ? "(not set)" : *k.value);
+        out << std::format("  {:<12} {}\n", "pull-jobs", clampPullJobs(c.pullJobs));
         return kExitOk;
     }
     const std::string key = (*pos)[0];
+    if (key == "pull-jobs") {
+        if (pos->size() == 1) {
+            out << clampPullJobs(c.pullJobs) << "\n";
+            return kExitOk;
+        }
+        auto jobs = parseJobs((*pos)[1], "pull-jobs", err);
+        if (!jobs) return jobs.error();
+        c.pullJobs = *jobs;
+        if (auto saved = saveConfig(ws.configPath(), c); !saved) return fail(err, saved.error());
+        out << "pull-jobs = " << c.pullJobs << "\n";
+        return kExitOk;
+    }
     auto it = std::ranges::find_if(keys, [&](const Key& k) { return key == k.name; });
     if (it == keys.end()) {
-        return usage(err, "unknown setting '" + key + "' (name, owner, repos-dir, api-url, affiliation, protocol)");
+        return usage(err, "unknown setting '" + key +
+                              "' (name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs)");
     }
     if (pos->size() == 1) {
         out << *it->value << "\n";

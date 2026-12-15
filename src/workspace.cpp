@@ -52,6 +52,7 @@ static json toJson(const WorkspaceConfig& c) {
         {"repos_dir", c.reposDir},
         {"github", {{"api_url", c.githubApiUrl}, {"default_owner", c.defaultOwner}, {"affiliation", c.affiliation}}},
         {"clone_protocol", c.cloneProtocol},
+        {"pull_jobs", c.pullJobs},
         {"created_at", c.createdAt},
     };
 }
@@ -81,6 +82,13 @@ std::expected<WorkspaceConfig, std::string> loadConfig(const fs::path& file) {
         c.affiliation = gh->value("affiliation", std::string{"owner"});
     }
     c.cloneProtocol = j.value("clone_protocol", std::string{"ssh"});
+    if (auto jobs = j.find("pull_jobs"); jobs != j.end()) {
+        if (!jobs->is_number_integer()) {
+            return std::unexpected(pathToUtf8(file) + ": pull_jobs must be a whole number");
+        }
+        const auto n = jobs->get<long long>();
+        c.pullJobs = n < 1 ? 1 : (n > 1000 ? 1000 : static_cast<int>(n));
+    }
     if (c.affiliation.empty()) c.affiliation = "owner";
     if (c.cloneProtocol.empty()) c.cloneProtocol = "ssh";
     if (c.githubApiUrl.empty()) c.githubApiUrl = kDefaultApiUrl;

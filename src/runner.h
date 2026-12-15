@@ -13,9 +13,21 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gitz {
+
+// How a program is started. The defaults match an interactive run: the
+// program shares gitz's stdin, so git and ssh can ask for a password.
+struct RunOptions {
+    // Give the program an empty stdin (the null device) instead of gitz's.
+    // Used when several programs run at the same time, so they never compete
+    // for the keyboard.
+    bool noStdin = false;
+    // Environment variables to set (or replace) for this program only.
+    std::vector<std::pair<std::string, std::string>> env;
+};
 
 struct ProcessResult {
     int exitCode = 0;
@@ -30,8 +42,17 @@ public:
     // and waits for it. stdin is inherited, so ssh can still ask for a key
     // passphrase. Returns an error string only when the program could not be
     // started (for example, it is not installed).
+    //
+    // The default runners may be called from several threads at once: each
+    // child process gets only its own pipe ends, never another call's.
     virtual std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv,
-                                                          const std::filesystem::path& cwd) = 0;
+                                                          const std::filesystem::path& cwd,
+                                                          const RunOptions& options) = 0;
+
+    std::expected<ProcessResult, std::string> run(const std::vector<std::string>& argv,
+                                                  const std::filesystem::path& cwd) {
+        return run(argv, cwd, RunOptions{});
+    }
 };
 
 std::unique_ptr<ProcessRunner> makeDefaultProcessRunner();

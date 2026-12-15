@@ -51,11 +51,42 @@ std::expected<std::vector<RepoResult>, std::string> cloneRepos(const std::vector
                                                                ProcessRunner& runner,
                                                                const Progress& progress = {});
 
+// How many repositories `gitz pull` may update at the same time.
+//
+// GitHub publishes no limit on simultaneous git connections. The figure it
+// does publish for git reads is a recommended maximum of 15 read operations
+// (clone/fetch) per second per repository ("Repository limits" in the GitHub
+// docs). gitz applies that figure to the whole run, not per repository, and
+// uses 80% of it, so the hard cap is 12. The default is 1: one repository at
+// a time, as before, and as tools such as Antora recommend for GitHub.
+inline constexpr int kDefaultPullJobs = 1;
+inline constexpr int kMaxPullJobs = 12;
+
+struct PullOptions {
+    bool ffOnly = false;
+    // Repositories pulled at the same time, 1 to kMaxPullJobs (clamped).
+    int jobs = kDefaultPullJobs;
+    // With jobs > 1, git and ssh must not ask questions: several prompts at
+    // once would fight over the keyboard. gitz then gives git an empty stdin,
+    // sets GIT_TERMINAL_PROMPT=0 and, when this is true and the repository
+    // has no core.sshCommand of its own, GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+    // (keys from ssh-agent still work; a key that needs a passphrase fails
+    // with a clear message instead of hanging). The caller sets it to false
+    // when GIT_SSH_COMMAND or GIT_SSH is already set.
+    bool batchSsh = true;
+};
+
+// Number of jobs to use for a requested value: at least 1, at most kMaxPullJobs.
+int clampPullJobs(long long requested);
+
 // Runs "git pull" in every listed repository that has a local folder.
 // Rows: OK, FAILED (with git's reason), NOT_A_GIT_REPO, MISSING, SKIPPED.
+// The rows, and the calls to `progress` (except PULLING, which is only sent
+// when jobs is 1), are always in list order, however many jobs run. One
+// repository failing never stops the others.
 std::expected<std::vector<RepoResult>, std::string> pullRepos(const std::vector<Repo>& repos,
                                                               const std::filesystem::path& dir,
-                                                              bool ffOnly, ProcessRunner& runner,
+                                                              const PullOptions& options, ProcessRunner& runner,
                                                               const Progress& progress = {});
 
 // Finds git repositories anywhere under `root` (not inside .git folders,
@@ -63,8 +94,9 @@ std::expected<std::vector<RepoResult>, std::string> pullRepos(const std::vector<
 std::vector<std::filesystem::path> findGitRepos(const std::filesystem::path& root);
 
 // Runs "git pull" in every repository findGitRepos() finds (no list needed).
+// Rows are in path order, as for pullRepos.
 std::expected<std::vector<RepoResult>, std::string> pullAllUnder(const std::filesystem::path& root,
-                                                                 bool ffOnly, ProcessRunner& runner,
+                                                                 const PullOptions& options, ProcessRunner& runner,
                                                                  const Progress& progress = {});
 
 struct CheckResult {
