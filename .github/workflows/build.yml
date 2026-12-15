@@ -126,7 +126,7 @@ jobs:
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$env:PACKAGE.zip"
 
       - name: Upload
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PACKAGE }}
           path: dist/${{ env.PACKAGE }}.*
