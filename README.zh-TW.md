@@ -28,7 +28,13 @@ gitz 是管理「一整個資料夾的 git repo」的命令列工具，用 C++23
 | Windows 11 | Visual Studio 2022 17.4 以上（或 VS 2026）的 C++ 桌面開發工作負載；或 MSYS2 UCRT64 的 g++ 13 以上 | CMake 3.25 以上、Ninja（VS 已內建） |
 | Linux | g++ 13 以上，或 clang 19 以上 | CMake 3.25 以上、Ninja、libcurl 開發套件（Ubuntu：`sudo apt install libcurl4-openssl-dev`） |
 
-預設建置 64 位元（x64）。CMake 偵測到 32 位元編譯器會直接停下並說明原因，例如在 MSYS2 的 MINGW32 終端機或 x86 的 Developer Prompt 裡。真的要 32 位元版，加上 `-DGITZ_ALLOW_32BIT=ON`。`gitz --version` 會顯示目前是幾位元，例如 `gitz 1.0.0 (windows x64, 64-bit)`。
+預設建置 64 位元（x64）。CMake 偵測到 32 位元編譯器會直接停下並說明原因，例如在 MSYS2 的 MINGW32 終端機或 x86 的 Developer Prompt 裡。真的要 32 位元版，加上 `-DGITZ_ALLOW_32BIT=ON`。`gitz --version`（或 `gitz version`）會顯示目前是幾位元，以及作者和公司，例如：
+
+```
+gitz 1.0.0 (windows x64, 64-bit)
+Author:  Rojar Smith
+Company: NEUHEX (https://neuhex.com)
+```
 
 不需要另外下載任何函式庫：
 

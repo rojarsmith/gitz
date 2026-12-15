@@ -13,6 +13,7 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
+            VALUE "CompanyName", "NEUHEX"
             VALUE "FileDescription", "gitz - manage a workspace of git repositories"
             VALUE "FileVersion", "@PROJECT_VERSION@"
             VALUE "InternalName", "gitz"

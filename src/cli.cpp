@@ -1193,7 +1193,9 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
         return args.empty() ? kExitUsage : kExitOk;
     }
     if (args[0] == "--version" || args[0] == "version") {
-        out << "gitz " << kVersion << " (" << buildTarget() << ")\n";
+        out << "gitz " << kVersion << " (" << buildTarget() << ")\n"
+            << "Author:  " << kAuthor << "\n"
+            << "Company: " << kCompany << " (" << kCompanyUrl << ")\n";
         return kExitOk;
     }
     if (std::ranges::find(args, "--help") != args.end() || std::ranges::find(args, "-h") != args.end()) {

@@ -28,7 +28,13 @@ gitz is a command-line tool for managing a folder full of git repositories. It i
 | Windows 11 | Visual Studio 2022 17.4+ (or VS 2026) with the "Desktop development with C++" workload, or MSYS2 UCRT64 g++ 13+ | CMake 3.25+, Ninja (bundled with Visual Studio) |
 | Linux | g++ 13+ or clang 19+ | CMake 3.25+, Ninja, libcurl development package (Ubuntu: `sudo apt install libcurl4-openssl-dev`) |
 
-Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` shows the target, for example `gitz 1.0.0 (windows x64, 64-bit)`.
+Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` (or `gitz version`) shows the target, the author and the company, for example:
+
+```
+gitz 1.0.0 (windows x64, 64-bit)
+Author:  Rojar Smith
+Company: NEUHEX (https://neuhex.com)
+```
 
 Nothing else needs to be downloaded:
 

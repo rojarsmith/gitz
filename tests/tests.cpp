@@ -614,6 +614,9 @@ TEST(cli_help_and_version) {
     CHECK_EQ(r.code, kExitUsage);
     r = runCli({"--version"}, fs::current_path(), nullptr);
     CHECK(contains(r.out, "gitz 1.0.0"));
+    CHECK(contains(r.out, "Author:  Rojar Smith\n"));
+    CHECK(contains(r.out, "Company: NEUHEX (https://neuhex.com)\n"));
+    CHECK_EQ(runCli({"version"}, fs::current_path(), nullptr).out, r.out);
     CHECK(contains(r.out, std::format("{}-bit", sizeof(void*) * 8)));
     CHECK_EQ(sizeof(void*), std::size_t{8});  // gitz builds are 64-bit by default
     r = runCli({"frobnicate"}, fs::current_path(), nullptr);
