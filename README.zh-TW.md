@@ -82,7 +82,7 @@ ctest --preset linux-debug
 
 ### GitHub Actions
 
-`.github/workflows/build.yml` 會在 GitHub 上編譯 Linux x64、Windows x64（MSVC）和 macOS Apple Silicon（arm64）版，每個平台都跑單元測試。推送 tag 時會自動執行，也可以在 Actions 頁面手動執行（Run workflow，可填 tag、分支或 commit）。編好的檔案（例如 `gitz-1.0.0-macos-arm64.tar.gz`）在那次執行頁面的 Artifacts 底下。macOS 版用的是 macOS 內建的 libcurl，需要 macOS 14 以上。
+`.github/workflows/build.yml` 會在 GitHub 上編譯 Linux x64、Windows x64（MSVC）和 macOS Apple Silicon（arm64）版，每個平台都跑單元測試。推送 tag 時會自動執行，也可以在 Actions 頁面手動執行（Run workflow，可填 tag、分支或 commit）。編好的檔案（例如 `gitz-1.0.0-macos-arm64.tar.gz`）在那次執行頁面的 Artifacts 底下。編譯的是 tag 而且三個平台都成功時，流程還會為那個 tag 發行 GitHub Release，附上三個檔案，說明文字用 `.github/release-notes/<tag>.md`；已經存在的 Release 不會被修改。macOS 版用的是 macOS 內建的 libcurl，需要 macOS 14 以上。
 
 ## 3. 試用
 

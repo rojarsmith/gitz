@@ -82,7 +82,7 @@ The program is at `build/linux-debug/gitz`. There is also `linux-release`, and `
 
 ### GitHub Actions
 
-`.github/workflows/build.yml` builds gitz on GitHub for Linux x64, Windows x64 (MSVC) and macOS Apple Silicon (arm64), and runs the unit tests on each. It runs when a tag is pushed, or by hand from the Actions tab (Run workflow, with an optional tag, branch or commit). The packages, such as `gitz-1.0.0-macos-arm64.tar.gz`, are on the run's page under Artifacts. The macOS build uses the libcurl that comes with macOS and needs macOS 14 or later.
+`.github/workflows/build.yml` builds gitz on GitHub for Linux x64, Windows x64 (MSVC) and macOS Apple Silicon (arm64), and runs the unit tests on each. It runs when a tag is pushed, or by hand from the Actions tab (Run workflow, with an optional tag, branch or commit). The packages, such as `gitz-1.0.0-macos-arm64.tar.gz`, are on the run's page under Artifacts. When the code built is a tag and every platform succeeds, the workflow also publishes a GitHub release for that tag with the three packages, using `.github/release-notes/<tag>.md` as its text; it never changes a release that already exists. The macOS build uses the libcurl that comes with macOS and needs macOS 14 or later.
 
 ## 3. Trying it out
 

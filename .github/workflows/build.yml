@@ -1,6 +1,12 @@
-# Builds gitz for every supported platform when a tag is pushed (for example
-# 1.0.0), or by hand from the Actions tab. Each build runs the unit tests and
-# uploads a zip / tar.gz as a workflow artifact. It does not publish a release.
+# Builds gitz for Linux x64, Windows x64 and macOS arm64, runs the unit tests
+# on each, and uploads a zip / tar.gz per platform as a workflow artifact.
+#
+# When the code built is a tag (a pushed tag, or Run workflow with a tag such
+# as 1.0.0 as the ref) and every platform succeeds, a GitHub release named
+# "gitz <tag>" is created for that tag with the three packages attached. Its
+# text comes from .github/release-notes/<tag>.md in the workflow's own commit
+# (GitHub's generated notes when that file is missing). An existing release is
+# never changed: the run fails instead.
 name: build
 
 on:
@@ -10,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Tag, branch or commit to build (empty: the branch you run it from)'
+        description: 'Tag, branch or commit to build. A tag (e.g. 1.0.0) also publishes its release. Empty: the branch you run it from'
         required: false
         default: ''
 
@@ -19,11 +25,52 @@ permissions:
 
 concurrency:
   group: build-${{ github.ref }}-${{ inputs.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  # Works out what to build, and whether it is a tag (which gets a release).
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      version: ${{ steps.ref.outputs.version }}
+      tag: ${{ steps.ref.outputs.tag }}
+    steps:
+      - name: Resolve the ref
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          ref="${INPUT_REF:-$REF_NAME}"
+          if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/-]+$' || [[ "$ref" == *..* ]]; then
+            echo "::error::'$ref' is not a valid tag, branch or commit name"
+            exit 1
+          fi
+          tag=""
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            tag="$ref"
+          elif [ "$EVENT" = workflow_dispatch ] && [ -n "$INPUT_REF" ]; then
+            found="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${ref}" \
+              --jq "map(select(.ref == \"refs/tags/${ref}\")) | length")"
+            if [ "$found" = 1 ]; then tag="$ref"; fi
+          fi
+          if [ -n "$tag" ]; then
+            echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+            echo "Building tag $tag; a release will be created if every platform succeeds."
+          else
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+            echo "Building $ref (not a tag, so no release)."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.platform }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -41,16 +88,14 @@ jobs:
       - name: Check out
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Package name
         shell: bash
         env:
-          REF_NAME: ${{ inputs.ref || github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
-        run: |
-          version="$(printf '%s' "$REF_NAME" | tr -c 'A-Za-z0-9._-' '-')"
-          echo "PACKAGE=gitz-${version}-${PLATFORM}" >> "$GITHUB_ENV"
+        run: echo "PACKAGE=gitz-${VERSION}-${PLATFORM}" >> "$GITHUB_ENV"
 
       # ----------------------------------------------------------------- Linux
       - name: Install libcurl (Linux)
@@ -64,9 +109,11 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       # --------------------------------------------------------------- Windows
+      # Static C++ runtime (/MT), so gitz.exe runs without the Visual C++
+      # Redistributable.
       - name: Configure (Windows, MSVC x64)
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
       # ----------------------------------------------------------------- macOS
       # Link the libcurl that ships with macOS (from the SDK), not a Homebrew
@@ -122,6 +169,14 @@ jobs:
           Copy-Item build/Release/gitz.exe dist/pkg/
           & dist/pkg/gitz.exe --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin.FullName /nologo /dependents dist/pkg/gitz.exe
+          $deps
+          if ($deps -match 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') {
+            Write-Error "gitz.exe needs the Visual C++ runtime DLLs"
+            exit 1
+          }
           Copy-Item README.md, README.zh-TW.md dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$env:PACKAGE.zip"
 
@@ -131,3 +186,41 @@ jobs:
           name: ${{ env.PACKAGE }}
           path: dist/${{ env.PACKAGE }}.*
           if-no-files-found: error
+
+  # Runs only for a tag, and only when every platform above succeeded.
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out the workflow's commit (for the release notes)
+        uses: actions/checkout@v5
+
+      - name: Download the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::A release for $TAG already exists. Delete it on GitHub first to publish it again; it was not changed."
+            exit 1
+          fi
+          files=(dist/*/*)
+          ls -l "${files[@]}"
+          notes=".github/release-notes/${TAG}.md"
+          if [ -f "$notes" ]; then
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "gitz $TAG" --notes-file "$notes"
+          else
+            echo "::warning::$notes not found; using GitHub's generated notes."
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "gitz $TAG" --generate-notes
+          fi
