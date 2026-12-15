@@ -129,6 +129,30 @@ gitz list microsoft        # 組織也可以，會自動翻頁拿到全部
 
 在工作區裡任何子資料夾執行都可以，gitz 會往上層找 `.gitz\config.json`，跟 git 找 `.git` 一樣。也可以用 `-C <資料夾>` 指定位置。
 
+#### 用哪個工作區
+
+gitz 依這個順序決定工作區：
+
+1. 有 `-C <資料夾>` 時：用包含該資料夾的工作區，不看 GITZ_WORKSPACE。
+2. 包含目前資料夾的工作區。
+3. 不在任何工作區裡時：用 `GITZ_WORKSPACE` 環境變數指定的資料夾。相對路徑從目前資料夾算起，指到工作區裡的子資料夾也可以。
+
+`GITZ_WORKSPACE` 有設但找不到工作區時，gitz 會報錯停下，不會默默忽略。設成空字串等於沒設。
+
+```powershell
+# 只在這個 PowerShell 視窗有效
+$env:GITZ_WORKSPACE = "D:\work\my-repos"
+gitz list                  # 在任何資料夾都會用 D:\work\my-repos 和它的 --owner
+
+# 之後開的每個視窗都有效（目前使用者）
+[Environment]::SetEnvironmentVariable("GITZ_WORKSPACE", "D:\work\my-repos", "User")
+
+# 在這個視窗取消
+Remove-Item Env:GITZ_WORKSPACE
+```
+
+Linux：`export GITZ_WORKSPACE=~/work/my-repos`。
+
 輸出範例：
 
 ```

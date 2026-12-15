@@ -41,6 +41,9 @@ Global options:
   -h, --help                      Show this help
   --version                       Show the version
 
+Which workspace: gitz uses the workspace that contains the current folder (or -C DIR).
+When there is none, it uses the folder in GITZ_WORKSPACE, if that variable is set.
+
 Token (optional): set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN (first one found wins).
 Without a token only public repositories are listed, at most 60 API requests per hour.
 )";
@@ -224,8 +227,37 @@ void printTable(const std::vector<const Repo*>& shown, std::ostream& out) {
     for (const auto& row : rows) line(row);
 }
 
+// Finds the workspace for commands that use one, in this order:
+//   1. the workspace containing `cwd` (the current folder, or -C DIR);
+//   2. when -C was not given, the folder in GITZ_WORKSPACE (relative paths are
+//      taken from the folder gitz was started in; any folder inside the
+//      workspace works too).
+// A GITZ_WORKSPACE that does not lead to a workspace is an error rather than
+// being silently ignored.
+std::expected<std::optional<Workspace>, std::string>
+locateWorkspace(const Environment& env, const fs::path& cwd, bool dashC) {
+    auto here = findWorkspace(cwd);
+    if (!here || *here || dashC) return here;
+
+    const auto var = env.getenv("GITZ_WORKSPACE");
+    if (!var || var->empty()) return here;
+    const fs::path dir = (env.cwd / utf8ToPath(*var)).lexically_normal();
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        return std::unexpected("GITZ_WORKSPACE is set to " + pathToUtf8(dir) + ", which is not a folder");
+    }
+    auto there = findWorkspace(dir);
+    if (!there) return std::unexpected("GITZ_WORKSPACE: " + there.error());
+    if (!*there) {
+        return std::unexpected("GITZ_WORKSPACE is set to " + pathToUtf8(dir) +
+                               ", which is not a gitz workspace (no .gitz/config.json there or "
+                               "in its parent folders). Run 'gitz init' there, or change GITZ_WORKSPACE.");
+    }
+    return there;
+}
+
 int cmdList(std::span<const std::string> rest, const Environment& env, const fs::path& cwd,
-            std::ostream& out, std::ostream& err) {
+            bool dashC, std::ostream& out, std::ostream& err) {
     Args a(rest);
     const bool asJson = a.flag("--json");
     const bool noForks = a.flag("--no-forks");
@@ -237,7 +269,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     auto pos = a.positionals(1);
     if (!pos) return usage(err, pos.error().message);
 
-    auto found = findWorkspace(cwd);
+    auto found = locateWorkspace(env, cwd, dashC);
     if (!found) return fail(err, found.error());
     const std::optional<Workspace>& ws = *found;
 
@@ -266,6 +298,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
             }
         }
         err << "Or name an account: gitz list <github-account>\n";
+        err << "Or set GITZ_WORKSPACE to the workspace folder.\n";
         return kExitUsage;
     }
     if (save && !ws) {
@@ -355,12 +388,14 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
         std::ostream& err) {
     std::vector<std::string> args = argsIn;
     fs::path cwd = env.cwd;
+    bool dashC = false;
 
     // Global -C DIR (may appear anywhere before the command's own arguments).
     for (std::size_t i = 0; i < args.size();) {
         if (args[i] == "-C") {
             if (i + 1 >= args.size()) return usage(err, "-C needs a directory");
             cwd = cwd / utf8ToPath(args[i + 1]);
+            dashC = true;
             std::error_code ec;
             if (!fs::is_directory(cwd, ec)) return fail(err, "not a directory: " + pathToUtf8(cwd));
             args.erase(args.begin() + static_cast<std::ptrdiff_t>(i),
@@ -386,7 +421,7 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
     const std::string command = args[0];
     const std::span<const std::string> rest(args.begin() + 1, args.end());
     if (command == "init") return cmdInit(rest, cwd, out, err);
-    if (command == "list" || command == "repos") return cmdList(rest, env, cwd, out, err);
+    if (command == "list" || command == "repos") return cmdList(rest, env, cwd, dashC, out, err);
     return usage(err, "unknown command: " + command);
 }
 

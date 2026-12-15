@@ -674,6 +674,60 @@ TEST(cli_list_hints_at_workspace_in_subfolder) {
     CHECK(contains(r.err, "has no default owner"));
 }
 
+TEST(cli_gitz_workspace_env) {
+    TempDir tmp;
+    FakeHttp http;
+    http.routes[kApi + "/users/rojarsmith"] = ok(userJson("rojarsmith"));
+    http.routes[kApi + "/users/rojarsmith/repos?type=owner&sort=full_name&per_page=100"] =
+        ok(array({repoJson("rojarsmith", "gitz")}));
+    http.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+    http.routes[kApi + "/users/octo/repos?type=owner&sort=full_name&per_page=100"] =
+        ok(array({repoJson("octo", "a"), repoJson("octo", "b")}));
+    CHECK_EQ(runCli({"init", "ws-rojar", "--owner", "rojarsmith"}, tmp.path, &http).code, kExitOk);
+    CHECK_EQ(runCli({"init", "ws-octo", "--owner", "octo"}, tmp.path, &http).code, kExitOk);
+    fs::create_directories(tmp.path / "elsewhere");
+    const std::string absRojar = pathToUtf8(tmp.path / "ws-rojar");
+
+    // Outside any workspace: GITZ_WORKSPACE (absolute) is used.
+    auto r = runCli({"list"}, tmp.path / "elsewhere", &http, {{"GITZ_WORKSPACE", absRojar}});
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "GitHub user rojarsmith"));
+
+    // Relative to the folder gitz was started in; a folder inside the workspace works too.
+    r = runCli({"list", "--save"}, tmp.path, &http, {{"GITZ_WORKSPACE", "ws-rojar/repos"}});
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(fs::is_regular_file(tmp.path / "ws-rojar" / ".gitz" / "cache" / "rojarsmith.json"));
+
+    // Being inside a workspace wins over GITZ_WORKSPACE.
+    r = runCli({"list"}, tmp.path / "ws-octo", &http, {{"GITZ_WORKSPACE", absRojar}});
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "GitHub user octo"));
+
+    // -C wins over GITZ_WORKSPACE, even when -C is not a workspace.
+    r = runCli({"-C", "ws-octo", "list"}, tmp.path, &http, {{"GITZ_WORKSPACE", absRojar}});
+    CHECK(contains(r.out, "GitHub user octo"));
+    r = runCli({"-C", "elsewhere", "list"}, tmp.path, &http, {{"GITZ_WORKSPACE", absRojar}});
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "not inside a gitz workspace"));
+
+    // Bad values are errors, not silently ignored.
+    r = runCli({"list"}, tmp.path / "elsewhere", &http, {{"GITZ_WORKSPACE", pathToUtf8(tmp.path / "missing")}});
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "which is not a folder"));
+    r = runCli({"list", "octo"}, tmp.path / "elsewhere", &http, {{"GITZ_WORKSPACE", pathToUtf8(tmp.path / "elsewhere")}});
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "is not a gitz workspace"));
+
+    // Empty value is the same as unset.
+    r = runCli({"list", "octo"}, tmp.path / "elsewhere", &http, {{"GITZ_WORKSPACE", ""}});
+    CHECK_EQ(r.code, kExitOk);
+
+    // An explicit account still uses the workspace from GITZ_WORKSPACE (for --save).
+    r = runCli({"list", "octo", "--save"}, tmp.path / "elsewhere", &http, {{"GITZ_WORKSPACE", absRojar}});
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(fs::is_regular_file(tmp.path / "ws-rojar" / ".gitz" / "cache" / "octo.json"));
+}
+
 TEST(cli_dash_C_option) {
     TempDir tmp;
     fs::create_directories(tmp.path / "here");

@@ -129,6 +129,30 @@ gitz list microsoft        # organizations work too; all pages are fetched
 
 It works from any sub-folder of the workspace: gitz walks up looking for `.gitz\config.json`, the way git looks for `.git`. You can also point at a workspace with `-C <dir>`.
 
+#### Which workspace is used
+
+gitz picks the workspace in this order:
+
+1. With `-C <dir>`: the workspace that contains `<dir>`. GITZ_WORKSPACE is ignored.
+2. The workspace that contains the current folder.
+3. Outside any workspace: the folder in the `GITZ_WORKSPACE` environment variable. A relative path is taken from the current folder, and a folder inside the workspace also works.
+
+If `GITZ_WORKSPACE` is set but does not lead to a workspace, gitz stops with an error instead of ignoring it. An empty value counts as unset.
+
+```powershell
+# This PowerShell window only
+$env:GITZ_WORKSPACE = "D:\work\my-repos"
+gitz list                  # from any folder, uses D:\work\my-repos and its --owner
+
+# Every new window (current user)
+[Environment]::SetEnvironmentVariable("GITZ_WORKSPACE", "D:\work\my-repos", "User")
+
+# Stop using it in this window
+Remove-Item Env:GITZ_WORKSPACE
+```
+
+On Linux: `export GITZ_WORKSPACE=~/work/my-repos`.
+
 Example output:
 
 ```
