@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <format>
 #include <fstream>
@@ -143,6 +144,20 @@ std::expected<std::optional<Workspace>, std::string> findWorkspace(fs::path star
         if (dir == dir.parent_path() || dir.empty()) break;  // reached the root
     }
     return std::optional<Workspace>{};
+}
+
+std::vector<fs::path> findChildWorkspaces(const fs::path& dir) {
+    std::vector<fs::path> found;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (it->is_directory(ec2) && fs::is_regular_file(it->path() / kWorkspaceDirName / kConfigFileName, ec2)) {
+            found.push_back(it->path());
+        }
+    }
+    std::ranges::sort(found);
+    return found;
 }
 
 }  // namespace gitz

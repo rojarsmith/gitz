@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace gitz {
 
@@ -59,6 +60,10 @@ std::expected<Workspace, std::string> initWorkspace(const InitOptions& options);
 // Walks up from `start` to find the nearest workspace. Returns std::nullopt
 // when there is none; returns an error when one is found but is unreadable.
 std::expected<std::optional<Workspace>, std::string> findWorkspace(std::filesystem::path start);
+
+// Lists the direct sub-folders of `dir` that are workspace roots (sorted).
+// Used only to give a helpful hint when no workspace is found from `dir`.
+std::vector<std::filesystem::path> findChildWorkspaces(const std::filesystem::path& dir);
 
 std::expected<WorkspaceConfig, std::string> loadConfig(const std::filesystem::path& file);
 std::expected<void, std::string> saveConfig(const std::filesystem::path& file,

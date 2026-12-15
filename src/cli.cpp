@@ -243,10 +243,30 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
 
     std::string account = pos->empty() ? std::string{} : pos->front();
     if (account.empty() && ws) account = ws->config.defaultOwner;
+    if (account.empty() && ws) {
+        return usage(err, "no account given and the workspace at " + pathToUtf8(ws->root) +
+                              " has no default owner (gitz list <github-account>)");
+    }
     if (account.empty()) {
-        return usage(err, ws ? "no account given and this workspace has no default owner "
-                               "(gitz list <github-account>)"
-                             : "no account given (gitz list <github-account>)");
+        // Not inside a workspace. Say where we looked, and point at a
+        // workspace in a sub-folder if there is one (a common slip right
+        // after "gitz init <folder>").
+        err << "gitz: no account given, and " << pathToUtf8(cwd)
+            << " is not inside a gitz workspace (looked here and in parent folders).\n";
+        const auto children = findChildWorkspaces(cwd);
+        if (!children.empty()) {
+            err << (children.size() == 1 ? "A workspace is in a sub-folder:\n"
+                                         : "Workspaces are in these sub-folders:\n");
+            for (const auto& c : children) {
+                const std::string name = pathToUtf8(c.filename());
+                const std::string quoted =
+                    name.find(' ') == std::string::npos ? name : "\"" + name + "\"";
+                err << "  gitz -C " << quoted << " list      (or: cd " << quoted
+                    << ", then gitz list)\n";
+            }
+        }
+        err << "Or name an account: gitz list <github-account>\n";
+        return kExitUsage;
     }
     if (save && !ws) {
         return fail(err, "--save needs a gitz workspace; run 'gitz init' first or use -C <workspace>");

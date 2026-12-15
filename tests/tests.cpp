@@ -645,6 +645,35 @@ TEST(cli_list_errors) {
     CHECK_EQ(r.code, kExitError);
 }
 
+TEST(cli_list_hints_at_workspace_in_subfolder) {
+    TempDir tmp;
+    FakeHttp http;
+    // Like: gitz init gitz-rojarsmith --owner rojarsmith, then gitz list from the parent.
+    auto r = runCli({"init", "gitz-rojarsmith", "--owner", "rojarsmith"}, tmp.path, &http);
+    CHECK_EQ(r.code, kExitOk);
+    fs::create_directories(tmp.path / "bin");
+    r = runCli({"list"}, tmp.path, &http);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "is not inside a gitz workspace"));
+    CHECK(contains(r.err, "gitz -C gitz-rojarsmith list"));
+    CHECK(!contains(r.err, "bin"));
+    CHECK(http.requestedUrls.empty());
+
+    // The suggested command works.
+    http.routes[kApi + "/users/rojarsmith"] = ok(userJson("rojarsmith"));
+    http.routes[kApi + "/users/rojarsmith/repos?type=owner&sort=full_name&per_page=100"] =
+        ok(array({repoJson("rojarsmith", "gitz")}));
+    r = runCli({"-C", "gitz-rojarsmith", "list"}, tmp.path, &http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "1 repositories"));
+
+    // Workspace without a default owner names the workspace.
+    r = runCli({"init", "other"}, tmp.path, &http);
+    r = runCli({"-C", "other", "list"}, tmp.path, &http);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "has no default owner"));
+}
+
 TEST(cli_dash_C_option) {
     TempDir tmp;
     fs::create_directories(tmp.path / "here");
