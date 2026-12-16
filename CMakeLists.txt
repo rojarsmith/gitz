@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gitz VERSION 1.0.0 LANGUAGES CXX)
+project(gitz VERSION 1.1.0 LANGUAGES CXX)
 
 # C++23: std::expected is used for error handling throughout.
 set(CMAKE_CXX_STANDARD 23)
