@@ -2,5 +2,4 @@ gitz
 Copyright 2026 NEUHEX (https://neuhex.com)
 
 This product includes nlohmann/json (https://github.com/nlohmann/json),
-Copyright (c) 2013-2022 Niels Lohmann, under the MIT License. Its license
-text is in the third-party folder next to the documentation.
+Copyright (c) 2013-2022 Niels Lohmann, under the MIT License.

@@ -105,7 +105,6 @@ gitz-1.0.0-windows-x64\            gitz-1.0.0-linux-x64/  (macOS the same)
   bin\gitz.exe                       bin/gitz
   docs\README.md                     share/doc/gitz/README.md
   docs\README.zh-TW.md               share/doc/gitz/README.zh-TW.md
-  docs\third-party\                  share/doc/gitz/third-party/
 ```
 
 Add the `bin` folder to your PATH, or copy the program somewhere already on it. On Linux and macOS the layout matches `/usr/local`, so `sudo cp -R gitz-1.0.0-linux-x64/bin gitz-1.0.0-linux-x64/share /usr/local/` also works. The same layout comes from a source build: `cmake --install build --prefix <folder>` installs it (with LICENSE and NOTICE in the documentation folder), and `cpack -C Release` run in the build folder makes the package (the install rules are in `CMakeLists.txt`).
@@ -443,4 +442,4 @@ If a next-page link points anywhere other than the API host, gitz stops rather t
 
 gitz is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 NEUHEX (https://neuhex.com); see [NOTICE](NOTICE).
 
-gitz includes [nlohmann/json](https://github.com/nlohmann/json) (MIT License, `third_party/nlohmann/LICENSE.MIT`). Packages carry its license under `docs\third-party\` (Windows) or `share/doc/gitz/third-party/` (Linux, macOS).
+gitz includes [nlohmann/json](https://github.com/nlohmann/json) (MIT License, `third_party/nlohmann/LICENSE.MIT`).

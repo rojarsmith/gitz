@@ -94,8 +94,8 @@ endif()
 
 # ---------------------------------------------------------------- install --
 # gitz is licensed under Apache-2.0 (LICENSE, NOTICE). Layout of an installed gitz:
-#   Windows:       bin\gitz.exe, docs\{README*.md,LICENSE,NOTICE}, docs\third-party\...
-#   Linux / macOS: bin/gitz, share/doc/gitz/{README*.md,LICENSE,NOTICE}, share/doc/gitz/third-party/...
+#   Windows:       bin\gitz.exe, docs\{README*.md,LICENSE,NOTICE}
+#   Linux / macOS: bin/gitz, share/doc/gitz/{README*.md,LICENSE,NOTICE}
 # A package (CPack, below) moves LICENSE and NOTICE up to its top folder.
 # On Linux and macOS this matches /usr/local, so `cmake --install build`
 # (with sudo) puts gitz in /usr/local/bin.
@@ -107,11 +107,6 @@ else()
 endif()
 install(TARGETS gitz RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES README.md README.zh-TW.md LICENSE NOTICE DESTINATION ${GITZ_INSTALL_DOCDIR})
-# nlohmann/json is compiled into gitz; its MIT license asks for the notice to
-# travel with the program.
-install(FILES third_party/nlohmann/LICENSE.MIT
-        DESTINATION ${GITZ_INSTALL_DOCDIR}/third-party
-        RENAME nlohmann-json-LICENSE.MIT)
 
 # ---------------------------------------------------------------- package --
 # `cpack -C Release` (from the build folder) makes

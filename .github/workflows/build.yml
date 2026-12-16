@@ -176,8 +176,7 @@ jobs:
             "./$PACKAGE/NOTICE" \
             "./$PACKAGE/bin/gitz" \
             "./$PACKAGE/share/doc/gitz/README.md" \
-            "./$PACKAGE/share/doc/gitz/README.zh-TW.md" \
-            "./$PACKAGE/share/doc/gitz/third-party/nlohmann-json-LICENSE.MIT" > expected.txt
+            "./$PACKAGE/share/doc/gitz/README.zh-TW.md" > expected.txt
           diff expected.txt files.txt
           test -x "check/$PACKAGE/bin/gitz"
           "check/$PACKAGE/bin/gitz" --version
@@ -204,8 +203,7 @@ jobs:
             "$env:PACKAGE/NOTICE",
             "$env:PACKAGE/bin/gitz.exe",
             "$env:PACKAGE/docs/README.md",
-            "$env:PACKAGE/docs/README.zh-TW.md",
-            "$env:PACKAGE/docs/third-party/nlohmann-json-LICENSE.MIT"
+            "$env:PACKAGE/docs/README.zh-TW.md"
           ) | Sort-Object
           if (Compare-Object $expected $files) {
             Compare-Object $expected $files

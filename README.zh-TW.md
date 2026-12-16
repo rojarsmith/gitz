@@ -105,7 +105,6 @@ gitz-1.0.0-windows-x64\            gitz-1.0.0-linux-x64/（macOS 相同）
   bin\gitz.exe                       bin/gitz
   docs\README.md                     share/doc/gitz/README.md
   docs\README.zh-TW.md               share/doc/gitz/README.zh-TW.md
-  docs\third-party\                  share/doc/gitz/third-party/
 ```
 
 把 `bin` 資料夾加進 PATH，或把程式複製到已經在 PATH 裡的地方。Linux 和 macOS 的結構跟 `/usr/local` 一樣，所以也可以用 `sudo cp -R gitz-1.0.0-linux-x64/bin gitz-1.0.0-linux-x64/share /usr/local/`。從原始碼建置也能得到同樣的結構：`cmake --install build --prefix <資料夾>` 會照這個結構安裝（LICENSE 和 NOTICE 放在說明文件資料夾），在建置資料夾執行 `cpack -C Release` 會做出發行檔（安裝規則在 `CMakeLists.txt`）。
@@ -443,4 +442,4 @@ resources/            Windows 圖示（gitz.ico），以及 exe 圖示和版本�
 
 gitz 採用 [Apache License 2.0](LICENSE) 授權。Copyright 2026 NEUHEX (https://neuhex.com)，見 [NOTICE](NOTICE)。
 
-gitz 內含 [nlohmann/json](https://github.com/nlohmann/json)（MIT 授權，`third_party/nlohmann/LICENSE.MIT`）。發行檔裡它的授權放在 `docs\third-party\`（Windows）或 `share/doc/gitz/third-party/`（Linux、macOS）。
+gitz 內含 [nlohmann/json](https://github.com/nlohmann/json)（MIT 授權，`third_party/nlohmann/LICENSE.MIT`）。
