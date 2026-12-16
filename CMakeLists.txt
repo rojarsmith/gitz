@@ -91,3 +91,61 @@ if(GITZ_BUILD_TESTS)
     target_link_libraries(gitz_tests PRIVATE gitz_core)
     add_test(NAME gitz_tests COMMAND gitz_tests)
 endif()
+
+# ---------------------------------------------------------------- install --
+# Layout of an installed (or packaged) gitz:
+#   Windows:       bin\gitz.exe, docs\README*.md, docs\third-party\...
+#   Linux / macOS: bin/gitz, share/doc/gitz/README*.md, share/doc/gitz/third-party/...
+# On Linux and macOS this matches /usr/local, so `cmake --install build`
+# (with sudo) puts gitz in /usr/local/bin.
+include(GNUInstallDirs)
+if(WIN32)
+    set(GITZ_INSTALL_DOCDIR docs)
+else()
+    set(GITZ_INSTALL_DOCDIR ${CMAKE_INSTALL_DOCDIR})
+endif()
+install(TARGETS gitz RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES README.md README.zh-TW.md DESTINATION ${GITZ_INSTALL_DOCDIR})
+# nlohmann/json is compiled into gitz; its MIT license asks for the notice to
+# travel with the program.
+install(FILES third_party/nlohmann/LICENSE.MIT
+        DESTINATION ${GITZ_INSTALL_DOCDIR}/third-party
+        RENAME nlohmann-json-LICENSE.MIT)
+
+# ---------------------------------------------------------------- package --
+# `cpack -C Release` (from the build folder) makes
+#   gitz-<version>-<platform>.zip     on Windows
+#   gitz-<version>-<platform>.tar.gz  on Linux and macOS
+# Each unpacks to one folder of the same name holding the layout above.
+# The release workflow sets CPACK_PACKAGE_FILE_NAME itself (-D) so the name
+# carries the tag or branch it built.
+if(WIN32)
+    set(GITZ_PKG_OS windows)
+elseif(APPLE)
+    set(GITZ_PKG_OS macos)
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" GITZ_PKG_OS)
+endif()
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(GITZ_PKG_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" GITZ_PKG_ARCH)
+endif()
+if(GITZ_PKG_ARCH MATCHES "^(x86_64|amd64|x64)$")
+    set(GITZ_PKG_ARCH x64)
+elseif(GITZ_PKG_ARCH MATCHES "^(aarch64|arm64)$")
+    set(GITZ_PKG_ARCH arm64)
+endif()
+
+set(CPACK_PACKAGE_NAME gitz)
+set(CPACK_PACKAGE_VENDOR "NEUHEX")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_FILE_NAME "gitz-${PROJECT_VERSION}-${GITZ_PKG_OS}-${GITZ_PKG_ARCH}")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_STRIP_FILES ON)
+if(WIN32)
+    set(CPACK_GENERATOR ZIP)
+else()
+    set(CPACK_GENERATOR TGZ)
+endif()
+include(CPack)

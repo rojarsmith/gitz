@@ -1,5 +1,7 @@
 # Builds gitz for Linux x64, Windows x64 and macOS arm64, runs the unit tests
-# on each, and uploads a zip / tar.gz per platform as a workflow artifact.
+# on each, and uploads a zip (Windows) or tar.gz (Linux, macOS) per platform as
+# a workflow artifact. Each package unpacks to one folder holding bin/ and the
+# documentation (see the install rules in CMakeLists.txt).
 #
 # When the code built is a tag (a pushed tag, or Run workflow with a tag such
 # as 1.0.0 as the ref) and every platform succeeds, a GitHub release named
@@ -144,47 +146,88 @@ jobs:
             build/gitz_tests
           fi
 
-      - name: Package (Linux, macOS)
+      # The layout comes from the install() rules in CMakeLists.txt; CPack puts
+      # it under one top folder named like the package:
+      #   gitz-<version>-windows-x64.zip     -> bin\gitz.exe, docs\...
+      #   gitz-<version>-<os>-<arch>.tar.gz  -> bin/gitz, share/doc/gitz/...
+      - name: Package
+        shell: bash
+        run: |
+          # Use the cpack next to cmake: on Windows runners Chocolatey has
+          # its own cpack.exe that can come first on the PATH.
+          cpack="$(dirname "$(command -v cmake)")/cpack"
+          "$cpack" --config build/CPackConfig.cmake -C Release -B dist \
+            -D CPACK_PACKAGE_FILE_NAME="$PACKAGE"
+          if [ "$RUNNER_OS" = Windows ]; then ext=zip; else ext=tar.gz; fi
+          echo "PACKAGE_FILE=${PACKAGE}.${ext}" >> "$GITHUB_ENV"
+          ls -l dist
+
+      # Unpacks the package just made and checks it: the exact list of files,
+      # that the program runs from bin, and that it needs nothing beyond the
+      # operating system.
+      - name: Check the package (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist/pkg
-          cp build/gitz dist/pkg/gitz
-          strip dist/pkg/gitz
-          dist/pkg/gitz --version
+          mkdir -p check
+          tar -C check -xzf "dist/$PACKAGE_FILE"
+          (cd check && find . -type f | sort) | tee files.txt
+          printf '%s\n' \
+            "./$PACKAGE/bin/gitz" \
+            "./$PACKAGE/share/doc/gitz/README.md" \
+            "./$PACKAGE/share/doc/gitz/README.zh-TW.md" \
+            "./$PACKAGE/share/doc/gitz/third-party/nlohmann-json-LICENSE.MIT" > expected.txt
+          diff expected.txt files.txt
+          test -x "check/$PACKAGE/bin/gitz"
+          "check/$PACKAGE/bin/gitz" --version
           if [ "$RUNNER_OS" = macOS ]; then
-            otool -L dist/pkg/gitz
-            if otool -L dist/pkg/gitz | grep -E '/opt/homebrew|/usr/local'; then
+            otool -L "check/$PACKAGE/bin/gitz"
+            if otool -L "check/$PACKAGE/bin/gitz" | grep -E '/opt/homebrew|/usr/local'; then
               echo "gitz links a library outside macOS itself" >&2
               exit 1
             fi
           fi
-          cp README.md README.zh-TW.md dist/pkg/
-          tar -C dist/pkg -czf "dist/${PACKAGE}.tar.gz" .
 
-      - name: Package (Windows)
+      - name: Check the package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/pkg | Out-Null
-          Copy-Item build/Release/gitz.exe dist/pkg/
-          & dist/pkg/gitz.exe --version
+          Expand-Archive -Path "dist/$env:PACKAGE_FILE" -DestinationPath check
+          $root = (Resolve-Path check).Path
+          $files = Get-ChildItem -Recurse -File check |
+            ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') } |
+            Sort-Object
+          $files
+          $expected = @(
+            "$env:PACKAGE/bin/gitz.exe",
+            "$env:PACKAGE/docs/README.md",
+            "$env:PACKAGE/docs/README.zh-TW.md",
+            "$env:PACKAGE/docs/third-party/nlohmann-json-LICENSE.MIT"
+          ) | Sort-Object
+          if (Compare-Object $expected $files) {
+            Compare-Object $expected $files
+            Write-Error "The package does not hold the expected files"
+            exit 1
+          }
+          $exe = "check/$env:PACKAGE/bin/gitz.exe"
+          & $exe --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-          $deps = & $dumpbin.FullName /nologo /dependents dist/pkg/gitz.exe
+          $deps = & $dumpbin.FullName /nologo /dependents $exe
           $deps
           if ($deps -match 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') {
             Write-Error "gitz.exe needs the Visual C++ runtime DLLs"
             exit 1
           }
-          Copy-Item README.md, README.zh-TW.md dist/pkg/
-          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$env:PACKAGE.zip"
 
+      # archive: false uploads the package file as it is, so downloading the
+      # artifact gives the .zip / .tar.gz itself rather than a zip around it.
+      # The artifact is then named after the file (gitz-...-windows-x64.zip).
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.PACKAGE }}
-          path: dist/${{ env.PACKAGE }}.*
+          path: dist/${{ env.PACKAGE_FILE }}
+          archive: false
           if-no-files-found: error
 
   # Runs only for a tag, and only when every platform above succeeded.
@@ -194,15 +237,19 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      actions: read
     steps:
       - name: Check out the workflow's commit (for the release notes)
         uses: actions/checkout@v5
 
+      # skip-decompress keeps each package as the file it is; without it the
+      # Windows .zip would be unpacked on download.
       - name: Download the packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
+        uses: actions/download-artifact@v8
+        with:
+          pattern: gitz-*
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
 
       - name: Create the release
         env:
@@ -213,8 +260,12 @@ jobs:
             echo "::error::A release for $TAG already exists. Delete it on GitHub first to publish it again; it was not changed."
             exit 1
           fi
-          files=(dist/*/*)
+          files=(dist/*)
           ls -l "${files[@]}"
+          if [ "${#files[@]}" -ne 3 ]; then
+            echo "::error::Expected 3 packages, found ${#files[@]}"
+            exit 1
+          fi
           notes=".github/release-notes/${TAG}.md"
           if [ -f "$notes" ]; then
             gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
