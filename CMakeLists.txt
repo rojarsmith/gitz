@@ -93,9 +93,10 @@ if(GITZ_BUILD_TESTS)
 endif()
 
 # ---------------------------------------------------------------- install --
-# Layout of an installed (or packaged) gitz:
-#   Windows:       bin\gitz.exe, docs\README*.md, docs\third-party\...
-#   Linux / macOS: bin/gitz, share/doc/gitz/README*.md, share/doc/gitz/third-party/...
+# gitz is licensed under Apache-2.0 (LICENSE, NOTICE). Layout of an installed gitz:
+#   Windows:       bin\gitz.exe, docs\{README*.md,LICENSE,NOTICE}, docs\third-party\...
+#   Linux / macOS: bin/gitz, share/doc/gitz/{README*.md,LICENSE,NOTICE}, share/doc/gitz/third-party/...
+# A package (CPack, below) moves LICENSE and NOTICE up to its top folder.
 # On Linux and macOS this matches /usr/local, so `cmake --install build`
 # (with sudo) puts gitz in /usr/local/bin.
 include(GNUInstallDirs)
@@ -105,7 +106,7 @@ else()
     set(GITZ_INSTALL_DOCDIR ${CMAKE_INSTALL_DOCDIR})
 endif()
 install(TARGETS gitz RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES README.md README.zh-TW.md DESTINATION ${GITZ_INSTALL_DOCDIR})
+install(FILES README.md README.zh-TW.md LICENSE NOTICE DESTINATION ${GITZ_INSTALL_DOCDIR})
 # nlohmann/json is compiled into gitz; its MIT license asks for the notice to
 # travel with the program.
 install(FILES third_party/nlohmann/LICENSE.MIT
@@ -116,7 +117,8 @@ install(FILES third_party/nlohmann/LICENSE.MIT
 # `cpack -C Release` (from the build folder) makes
 #   gitz-<version>-<platform>.zip     on Windows
 #   gitz-<version>-<platform>.tar.gz  on Linux and macOS
-# Each unpacks to one folder of the same name holding the layout above.
+# Each unpacks to one folder of the same name holding the layout above, with
+# LICENSE and NOTICE at the top of that folder rather than under the docs.
 # The release workflow sets CPACK_PACKAGE_FILE_NAME itself (-D) so the name
 # carries the tag or branch it built.
 if(WIN32)
@@ -148,4 +150,6 @@ if(WIN32)
 else()
     set(CPACK_GENERATOR TGZ)
 endif()
+set(CPACK_GITZ_DOCDIR "${GITZ_INSTALL_DOCDIR}")
+set(CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package-top-files.cmake")
 include(CPack)
