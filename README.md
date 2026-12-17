@@ -31,7 +31,7 @@ gitz is a command-line tool for managing a folder full of git repositories. It i
 Builds are 64-bit (x64) by default. If CMake detects a 32-bit compiler, for example in an MSYS2 MINGW32 shell or an x86 Developer Prompt, it stops and says why. To build 32-bit anyway, pass `-DGITZ_ALLOW_32BIT=ON`. `gitz --version` (or `gitz version`) shows the target, the author and the company, for example:
 
 ```
-gitz 1.1.0 (windows x64, 64-bit)
+gitz 1.2.0 (windows x64, 64-bit)
 Author:  Rojar Smith
 Company: NEUHEX (https://neuhex.com)
 ```
@@ -92,14 +92,14 @@ The program is at `build/linux-debug/gitz`. There is also `linux-release`, and `
 
 ### GitHub Actions
 
-`.github/workflows/build.yml` builds gitz on GitHub for Linux x64, Windows x64 (MSVC) and macOS Apple Silicon (arm64), and runs the unit tests on each. It runs when a tag is pushed, or by hand from the Actions tab (Run workflow, with an optional tag, branch or commit). The packages, such as `gitz-1.1.0-macos-arm64.tar.gz`, are on the run's page under Artifacts; downloading one gives the package file itself. When the code built is a tag and every platform succeeds, the workflow also publishes a GitHub release for that tag with the three packages, using `.github/release-notes/<tag>.md` as its text; it never changes a release that already exists. The macOS build uses the libcurl that comes with macOS and needs macOS 14 or later.
+`.github/workflows/build.yml` builds gitz on GitHub for Linux x64, Windows x64 (MSVC) and macOS Apple Silicon (arm64), and runs the unit tests on each. It runs when a tag is pushed, or by hand from the Actions tab (Run workflow, with an optional tag, branch or commit). The packages, such as `gitz-1.2.0-macos-arm64.tar.gz`, are on the run's page under Artifacts; downloading one gives the package file itself. When the code built is a tag and every platform succeeds, the workflow also publishes a GitHub release for that tag with the three packages, using `.github/release-notes/<tag>.md` as its text; it never changes a release that already exists. The macOS build uses the libcurl that comes with macOS and needs macOS 14 or later.
 
 ### Packages
 
 Each package unpacks to one folder named like the package, for example:
 
 ```text
-gitz-1.1.0-windows-x64\            gitz-1.1.0-linux-x64/  (macOS the same)
+gitz-1.2.0-windows-x64\            gitz-1.2.0-linux-x64/  (macOS the same)
   LICENSE                            LICENSE
   NOTICE                             NOTICE
   bin\gitz.exe                       bin/gitz
@@ -107,7 +107,7 @@ gitz-1.1.0-windows-x64\            gitz-1.1.0-linux-x64/  (macOS the same)
   docs\README.zh-TW.md               share/doc/gitz/README.zh-TW.md
 ```
 
-Add the `bin` folder to your PATH, or copy the program somewhere already on it. On Linux and macOS the layout matches `/usr/local`, so `sudo cp -R gitz-1.1.0-linux-x64/bin gitz-1.1.0-linux-x64/share /usr/local/` also works. The same layout comes from a source build: `cmake --install build --prefix <folder>` installs it (with LICENSE and NOTICE in the documentation folder), and `cpack -C Release` run in the build folder makes the package (the install rules are in `CMakeLists.txt`).
+Add the `bin` folder to your PATH, or copy the program somewhere already on it. On Linux and macOS the layout matches `/usr/local`, so `sudo cp -R gitz-1.2.0-linux-x64/bin gitz-1.2.0-linux-x64/share /usr/local/` also works. The same layout comes from a source build: `cmake --install build --prefix <folder>` installs it (with LICENSE and NOTICE in the documentation folder), and `cpack -C Release` run in the build folder makes the package (the install rules are in `CMakeLists.txt`).
 
 ## 3. Trying it out
 

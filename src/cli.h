@@ -18,7 +18,7 @@
 
 namespace gitz {
 
-inline constexpr const char* kVersion = "1.1.0";
+inline constexpr const char* kVersion = "1.2.0";
 inline constexpr const char* kAuthor = "Rojar Smith";
 inline constexpr const char* kCompany = "NEUHEX";
 inline constexpr const char* kCompanyUrl = "https://neuhex.com";

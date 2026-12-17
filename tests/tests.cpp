@@ -616,7 +616,7 @@ TEST(cli_help_and_version) {
     r = runCli({}, fs::current_path(), nullptr);
     CHECK_EQ(r.code, kExitUsage);
     r = runCli({"--version"}, fs::current_path(), nullptr);
-    CHECK(contains(r.out, "gitz 1.1.0"));
+    CHECK(contains(r.out, "gitz 1.2.0"));
     CHECK(contains(r.out, "Author:  Rojar Smith\n"));
     CHECK(contains(r.out, "Company: NEUHEX (https://neuhex.com)\n"));
     CHECK_EQ(runCli({"version"}, fs::current_path(), nullptr).out, r.out);

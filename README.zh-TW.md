@@ -31,7 +31,7 @@ gitz 是管理「一整個資料夾的 git repo」的命令列工具，用 C++23
 預設建置 64 位元（x64）。CMake 偵測到 32 位元編譯器會直接停下並說明原因，例如在 MSYS2 的 MINGW32 終端機或 x86 的 Developer Prompt 裡。真的要 32 位元版，加上 `-DGITZ_ALLOW_32BIT=ON`。`gitz --version`（或 `gitz version`）會顯示目前是幾位元，以及作者和公司，例如：
 
 ```
-gitz 1.1.0 (windows x64, 64-bit)
+gitz 1.2.0 (windows x64, 64-bit)
 Author:  Rojar Smith
 Company: NEUHEX (https://neuhex.com)
 ```
@@ -92,14 +92,14 @@ ctest --preset linux-debug
 
 ### GitHub Actions
 
-`.github/workflows/build.yml` 會在 GitHub 上編譯 Linux x64、Windows x64（MSVC）和 macOS Apple Silicon（arm64）版，每個平台都跑單元測試。推送 tag 時會自動執行，也可以在 Actions 頁面手動執行（Run workflow，可填 tag、分支或 commit）。編好的檔案（例如 `gitz-1.1.0-macos-arm64.tar.gz`）在那次執行頁面的 Artifacts 底下，下載下來就是那個檔案本身。編譯的是 tag 而且三個平台都成功時，流程還會為那個 tag 發行 GitHub Release，附上三個檔案，說明文字用 `.github/release-notes/<tag>.md`；已經存在的 Release 不會被修改。macOS 版用的是 macOS 內建的 libcurl，需要 macOS 14 以上。
+`.github/workflows/build.yml` 會在 GitHub 上編譯 Linux x64、Windows x64（MSVC）和 macOS Apple Silicon（arm64）版，每個平台都跑單元測試。推送 tag 時會自動執行，也可以在 Actions 頁面手動執行（Run workflow，可填 tag、分支或 commit）。編好的檔案（例如 `gitz-1.2.0-macos-arm64.tar.gz`）在那次執行頁面的 Artifacts 底下，下載下來就是那個檔案本身。編譯的是 tag 而且三個平台都成功時，流程還會為那個 tag 發行 GitHub Release，附上三個檔案，說明文字用 `.github/release-notes/<tag>.md`；已經存在的 Release 不會被修改。macOS 版用的是 macOS 內建的 libcurl，需要 macOS 14 以上。
 
 ### 發行檔的內容
 
 每個發行檔解開後是一個同名的資料夾，例如：
 
 ```text
-gitz-1.1.0-windows-x64\            gitz-1.1.0-linux-x64/（macOS 相同）
+gitz-1.2.0-windows-x64\            gitz-1.2.0-linux-x64/（macOS 相同）
   LICENSE                            LICENSE
   NOTICE                             NOTICE
   bin\gitz.exe                       bin/gitz
@@ -107,7 +107,7 @@ gitz-1.1.0-windows-x64\            gitz-1.1.0-linux-x64/（macOS 相同）
   docs\README.zh-TW.md               share/doc/gitz/README.zh-TW.md
 ```
 
-把 `bin` 資料夾加進 PATH，或把程式複製到已經在 PATH 裡的地方。Linux 和 macOS 的結構跟 `/usr/local` 一樣，所以也可以用 `sudo cp -R gitz-1.1.0-linux-x64/bin gitz-1.1.0-linux-x64/share /usr/local/`。從原始碼建置也能得到同樣的結構：`cmake --install build --prefix <資料夾>` 會照這個結構安裝（LICENSE 和 NOTICE 放在說明文件資料夾），在建置資料夾執行 `cpack -C Release` 會做出發行檔（安裝規則在 `CMakeLists.txt`）。
+把 `bin` 資料夾加進 PATH，或把程式複製到已經在 PATH 裡的地方。Linux 和 macOS 的結構跟 `/usr/local` 一樣，所以也可以用 `sudo cp -R gitz-1.2.0-linux-x64/bin gitz-1.2.0-linux-x64/share /usr/local/`。從原始碼建置也能得到同樣的結構：`cmake --install build --prefix <資料夾>` 會照這個結構安裝（LICENSE 和 NOTICE 放在說明文件資料夾），在建置資料夾執行 `cpack -C Release` 會做出發行檔（安裝規則在 `CMakeLists.txt`）。
 
 ## 3. 試用
 
