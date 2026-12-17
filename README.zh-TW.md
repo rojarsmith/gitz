@@ -305,9 +305,16 @@ gitz clone --from D:\old\urls.txt --dir D:\src
 已經存在的資料夾一律不動（EXISTS）。每個 repo 會在目標資料夾執行 `git clone -- <URL> <名稱>`。只要有一個 clone 失敗（FAILED），結束碼就是 1。
 
 ```
-[CLONED]      alpha
+[CLONED]      alpha https://github.com/rojarsmith/alpha.git
 [EXISTS]      beta  folder already exists
-[FAILED]      gamma fatal: Could not read from remote repository.
+[FAILED]      gamma
+              Repository not found on the remote
+              hint: it may have been renamed or deleted, or this account lost access
+
+Cloned 1 repositories, 1 failed (1 already present).
+
+Failed (1):
+  gamma  Repository not found on the remote
 ```
 
 ssh URL 需要 GitHub 認得你帳號的 SSH 金鑰。沒有的話用 `--protocol https`，或 `gitz config protocol https`。
@@ -331,11 +338,18 @@ Source list: D:\work\my-repos\.gitz\cache\rojarsmith.json (saved list, 3 entries
 Target directory: D:\work\my-repos\repos
 Jobs: 1 at a time
 
-[OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +-
-[FAILED] beta  error: Your local changes to the following files would be overwritten by merge: | f.txt | ...
+[OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +- | 1 file changed, 1 insertion(+), 1 deletion(-)
+[FAILED] beta
+         error: Your local changes to the following files would be overwritten by merge:
+             f.txt
+         Please commit your changes or stash them before you merge.
+         Aborting
 [OK]     gamma Already up to date.
 
 Summary: 1 FAILED, 2 OK
+
+Failed (1):
+  beta  Uncommitted changes would be overwritten: f.txt
 ```
 
 `--all` 也會找子資料夾，略過符號連結，找到 repo 後不再往它裡面找。
@@ -352,6 +366,42 @@ Summary: 1 FAILED, 2 OK
 - 一個 repo 失敗不會讓其他 repo 停下。只有影響全部 repo 的問題（例如沒裝 git）才會中止。
 - git 和 ssh 不能發問，因為好幾個提示同時出現會搶鍵盤。gitz 給 git 空的輸入、設定 `GIT_TERMINAL_PROMPT=0`，並用 `-o BatchMode=yes` 執行 ssh。所以 ssh URL 請用放在 ssh-agent 裡（或沒有 passphrase）的金鑰，https URL 請用 credential helper（Windows 上是 Git Credential Manager）。需要手動輸入密碼的 repo 會失敗並顯示 git 的訊息，gitz 會建議改用 `-j 1`。
 - 你自己指定了 ssh 指令時 gitz 不會改動：環境變數 `GIT_SSH_COMMAND` 或 `GIT_SSH`，或該 repo 的 git 設定 `core.sshCommand`。
+
+#### 畫面上顯示什麼，報告檔保留什麼
+
+畫面上每一列的狀態會加顏色：OK 和 CLONED 是綠色，FAILED 是紅色，需要看一下的狀態（SKIPPED、MISSING、NOT_A_GIT_REPO、NO_REMOTE、REMOTE_MISMATCH、EXTRA）是黃色。FAILED 那一列會把原因放在下面幾行，只留 git 訊息中重要的一兩行；gitz 認得問題時再加一行提示（hint）。摘要之後會再列一次失敗的 repo，不用往上捲。以下是在 PowerShell 執行 `gitz pull -j 8` 的畫面（不含顏色）：
+
+```
+Pulling 4 repositories, up to 8 at a time ...
+[FAILED]         storage
+                 Uncommitted changes would be overwritten: README.md
+                 hint: commit or stash them (git stash) in that folder, then pull again
+[OK]             stm32-knight        Already up to date.
+[FAILED]         stream-relay-nodejs
+                 kex_exchange_identification: read: Software caused connection abort
+                 hint: network or connection problem; run the command again
+[OK]             to-mdx              Fast-forward, 1 file changed, 1 insertion(+), 1 deletion(-)
+
+Summary: 2 FAILED, 2 OK
+
+Failed (2):
+  storage              Uncommitted changes would be overwritten: README.md
+  stream-relay-nodejs  kex_exchange_identification: read: Software caused connection abort
+Report saved to D:\work\my-repos\.gitz\reports\pull.txt
+```
+
+以前同樣兩個失敗各是一長行，git 的多行訊息用 ` | ` 接在一起。
+
+報告檔（`.gitz\reports\pull.txt`）是純文字，沒有顏色碼，每個 FAILED 列下面保留 git 的完整訊息，如上面的報告範例。
+
+什麼時候有顏色：
+
+- `--color auto`（預設）：只有輸出到終端機時才有。導向檔案（`gitz pull > out.txt`）或用管線交給其他程式時不加。設定環境變數 `NO_COLOR`（非空值）或 `TERM=dumb` 也會關掉。
+- `--color always` 或 `--color never` 只對這一次決定（也可寫成 `--color=always`）。它和 `-C` 一樣可以放在命令列任何位置，而且優先於 `NO_COLOR`。
+
+在 Windows 上，gitz 啟動時會開啟主控台的顏色支援（virtual terminal 模式），結束時還原。Windows 10 和 11 上的 Windows PowerShell 5.1、PowerShell 7、cmd.exe 和 Windows Terminal 都支援；不支援的舊主控台會改成不加顏色。在 Git Bash 裡 gitz 也認得它的終端機，一樣有顏色。輸出只用 ASCII 字元（沒有方框線或 emoji），所以任何主控台字碼頁（例如 cp950）都能正確顯示。
+
+gitz 怎麼縮短 git 的訊息：它認得會被覆蓋的本機修改或未追蹤檔案（並列出檔名）、合併衝突、本機和遠端分支分岔、分支沒有 upstream、SSH 金鑰被拒、不認得的主機金鑰、需要密碼卻無法詢問、找不到 repo，以及網路或連線錯誤。其他情況顯示 git 的 `error:` 和 `fatal:` 行。它讀的是 git 的英文訊息；git 設成其他語言時，改顯示 git 自己的前幾行。
 
 ### 3.7 比對資料夾和清單
 
@@ -462,6 +512,7 @@ src/
   github.*            GitHub API：判斷使用者或組織、翻頁、deploy key、/meta、錯誤訊息
   repolist.*          讀寫 repo 清單、解析 GitHub URL
   localrepos.*        對資料夾做 clone / pull / check，以及報告格式
+  terminal.*          畫面上的顏色，以及 git 錯誤訊息的簡短說明
   deploykey.*         ssh 金鑰檔、~/.ssh/config、known_hosts
   runner.h / runner.cpp  執行 git 和 ssh-keygen（介面、Windows 參數加引號）
   runner_win.cpp      Windows 實作（CreateProcessW）

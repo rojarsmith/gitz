@@ -33,6 +33,10 @@ struct Environment {
     std::function<std::unique_ptr<ProcessRunner>()> makeRunner;
     // This computer's name, used in the default deploy key title.
     std::string hostname;
+    // True when stdout is a terminal that shows ANSI colors (see
+    // prepareColorTerminal). With --color auto, gitz colors its output only
+    // then. False in tests, so captured output has no escape codes.
+    bool colorTerminal = false;
 };
 
 // Exit codes

@@ -31,6 +31,7 @@ add_library(gitz_core STATIC
     src/http_common.cpp
     src/localrepos.cpp
     src/runner.cpp
+    src/terminal.cpp
     src/repolist.cpp
     src/utf8.cpp
     src/workspace.cpp

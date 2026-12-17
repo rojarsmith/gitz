@@ -4,6 +4,7 @@
 #include "github.h"
 #include "localrepos.h"
 #include "repolist.h"
+#include "terminal.h"
 #include "utf8.h"
 #include "workspace.h"
 
@@ -103,6 +104,8 @@ Usage:
 
 Global options:
   -C DIR                           Run as if gitz was started in DIR
+  --color auto|always|never        Color the status of clone, pull and check rows (default: auto,
+                                   only on a terminal and not when NO_COLOR is set)
   -h, --help                       Show this help
   --version                        Show the version
 
@@ -945,7 +948,7 @@ std::size_t countStatus(const std::vector<RepoResult>& rows, const std::string& 
     return static_cast<std::size_t>(std::ranges::count(rows, status, &RepoResult::status));
 }
 
-int cmdClone(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+int cmdClone(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC, bool color,
              std::ostream& out, std::ostream& err) {
     Args a(rest);
     const bool dryRun = a.flag("--dry-run");
@@ -972,11 +975,12 @@ int cmdClone(std::span<const std::string> rest, const Environment& env, const fs
     auto runner = env.makeRunner();
     std::size_t nameWidth = 0;
     for (const Repo& r : src->repos) nameWidth = std::max(nameWidth, r.name.size());
+    const RowStyle style{color, true};
     auto rows = cloneRepos(src->repos, {*dir, *protocol, dryRun}, *runner, [&](const RepoResult& row) {
         if (row.status == "CLONING") {
             out << "Cloning " << row.name << " ..." << std::endl;
         } else {
-            out << formatRow(row, 11, nameWidth) << std::endl;
+            out << formatRow(row, 11, nameWidth, style) << std::endl;
         }
     });
     if (!rows) return fail(err, rows.error());
@@ -991,10 +995,11 @@ int cmdClone(std::span<const std::string> rest, const Environment& env, const fs
         out << std::format("Cloned {} repositories, {} failed ({} already present", cloned, failed, exists);
     }
     out << (skipped ? std::format(", {} skipped).\n", skipped) : ").\n");
+    if (const std::string list = failedList(*rows, style); !list.empty()) out << "\n" << list;
     return failed ? kExitError : kExitOk;
 }
 
-int cmdPull(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+int cmdPull(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC, bool color,
             std::ostream& out, std::ostream& err) {
     Args a(rest);
     const bool all = a.flag("--all");
@@ -1044,9 +1049,13 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     ReportInfo info{"GitHub Pull Report", {}};
     std::expected<std::vector<RepoResult>, std::string> rows;
     auto runner = env.makeRunner();
+    const RowStyle style{color, true};
+    // Names in one column (very long names are not padded to).
+    std::size_t nameWidth = 0;
+    const auto widen = [&](std::size_t n) { nameWidth = std::max(nameWidth, std::min<std::size_t>(n, 40)); };
     auto progress = [&](const RepoResult& row) {
         if (row.status == "PULLING") out << "Pulling " << row.name << " ..." << std::endl;
-        else out << formatRow(row, 14, 0) << std::endl;
+        else out << formatRow(row, 14, nameWidth, style) << std::endl;
     };
     auto startLine = [&](const auto& countRepos) {
         if (options.jobs > 1) {
@@ -1064,7 +1073,9 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
         info.header.push_back({"Source list", "every git repository under the folder (--all)"});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
         info.header.push_back({"Jobs", jobsText});
-        startLine([&] { return findGitRepos(*dir).size(); });
+        const auto found = findGitRepos(*dir);
+        for (const fs::path& p : found) widen(pathToUtf8(p.lexically_relative(*dir)).size());
+        startLine([&] { return found.size(); });
         rows = pullAllUnder(*dir, options, *runner, progress);
     } else {
         auto src = loadSource(*common, env, cwd, ws, "pull", err);
@@ -1072,6 +1083,7 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
         info.header.push_back({"Source list", src->description});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
         info.header.push_back({"Jobs", jobsText});
+        for (const Repo& r : src->repos) widen(r.name.size());
         startLine([&] { return src->repos.size(); });
         rows = pullRepos(src->repos, *dir, options, *runner, progress);
     }
@@ -1079,6 +1091,7 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
 
     const std::string report = formatReport(info, *rows);
     out << "\n" << summaryLine(*rows) << "\n";
+    if (const std::string list = failedList(*rows, style); !list.empty()) out << "\n" << list;
     if (options.jobs > 1 && std::ranges::any_of(*rows, [](const RepoResult& row) {
             return row.status == "FAILED" &&
                    (row.detail.find("Permission denied") != std::string::npos ||
@@ -1092,7 +1105,7 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     return countStatus(*rows, "FAILED") ? kExitError : kExitOk;
 }
 
-int cmdCheck(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC,
+int cmdCheck(std::span<const std::string> rest, const Environment& env, const fs::path& cwd, bool dashC, bool color,
              std::ostream& out, std::ostream& err) {
     Args a(rest);
     const bool strict = a.flag("--strict");
@@ -1117,7 +1130,7 @@ int cmdCheck(std::span<const std::string> rest, const Environment& env, const fs
     ReportInfo info{"GitHub Clone Integrity Report",
                     {{"Source list", src->description}, {"Scanned directory", pathToUtf8(*dir)}}};
     const std::string report = formatReport(info, result->rows, result->extras);
-    out << report;
+    out << (color ? formatReport(info, result->rows, result->extras, {true, true}) : report);
     if (int rc = writeReport(*common, cwd, ws, "check.txt", report, out, err); rc != kExitOk) return rc;
     const bool allOk = result->extras.empty() &&
                        std::ranges::all_of(result->rows, [](const RepoResult& r) { return r.status == "OK"; });
@@ -1453,10 +1466,17 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
     std::vector<std::string> args = argsIn;
     fs::path cwd = env.cwd;
     bool dashC = false;
+    std::optional<std::string> colorText;
 
-    // Global -C DIR (may appear anywhere before the command's own arguments).
+    // Global -C DIR and --color WHEN (may appear anywhere in the arguments).
     for (std::size_t i = 0; i < args.size();) {
-        if (args[i] == "-C") {
+        if (args[i] == "--color" || args[i].starts_with("--color=")) {
+            if (args[i] == "--color" && i + 1 >= args.size()) return usage(err, "--color needs auto, always or never");
+            const std::size_t used = args[i] == "--color" ? 2 : 1;
+            colorText = used == 2 ? args[i + 1] : args[i].substr(8);
+            args.erase(args.begin() + static_cast<std::ptrdiff_t>(i),
+                       args.begin() + static_cast<std::ptrdiff_t>(i + used));
+        } else if (args[i] == "-C") {
             if (i + 1 >= args.size()) return usage(err, "-C needs a directory");
             cwd = cwd / utf8ToPath(args[i + 1]);
             dashC = true;
@@ -1468,6 +1488,11 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
             ++i;
         }
     }
+
+    const auto colorMode = colorText ? parseColorMode(*colorText) : ColorMode::Auto;
+    if (!colorMode) return usage(err, "--color must be auto, always or never, not '" + *colorText + "'");
+    const bool color = useColor(*colorMode, env.colorTerminal, env.getenv ? env.getenv("NO_COLOR") : std::nullopt,
+                                env.getenv ? env.getenv("TERM") : std::nullopt);
 
     if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
         (args.empty() ? err : out) << kUsage;
@@ -1488,9 +1513,9 @@ int run(const std::vector<std::string>& argsIn, const Environment& env, std::ost
     const std::span<const std::string> rest(args.begin() + 1, args.end());
     if (command == "init") return cmdInit(rest, cwd, out, err);
     if (command == "list" || command == "repos") return cmdList(rest, env, cwd, dashC, out, err);
-    if (command == "clone") return cmdClone(rest, env, cwd, dashC, out, err);
-    if (command == "pull") return cmdPull(rest, env, cwd, dashC, out, err);
-    if (command == "check") return cmdCheck(rest, env, cwd, dashC, out, err);
+    if (command == "clone") return cmdClone(rest, env, cwd, dashC, color, out, err);
+    if (command == "pull") return cmdPull(rest, env, cwd, dashC, color, out, err);
+    if (command == "check") return cmdCheck(rest, env, cwd, dashC, color, out, err);
     if (command == "local") return cmdLocal(rest, env, cwd, dashC, out, err);
     if (command == "config") return cmdConfig(rest, env, cwd, dashC, out, err);
     if (command == "deploy-key") return cmdDeployKey(rest, env, cwd, dashC, out, err);

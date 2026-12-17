@@ -1,6 +1,7 @@
 #include "localrepos.h"
 
 #include "http.h"
+#include "terminal.h"
 #include "utf8.h"
 #include "workspace.h"
 
@@ -78,9 +79,9 @@ std::expected<RepoResult, std::string> pullOne(const fs::path& repoDir, const st
     auto r = runner.run(argv, repoDir, run);
     if (!r) return std::unexpected(r.error());
     std::string detail = oneLine(r->output);
-    if (r->exitCode == 0) return RepoResult{"OK", name, detail.empty() ? "done" : detail};
+    if (r->exitCode == 0) return RepoResult{"OK", name, detail.empty() ? "done" : detail, r->output};
     if (detail.empty()) detail = std::format("git pull exited with code {}", r->exitCode);
-    return RepoResult{"FAILED", name, detail};
+    return RepoResult{"FAILED", name, detail, r->output};
 }
 
 // One row of a pull: either already decided (MISSING, SKIPPED, ...) or a
@@ -194,7 +195,8 @@ std::expected<std::vector<RepoResult>, std::string> cloneRepos(const std::vector
             } else {
                 std::string detail = oneLine(r->output);
                 row = {"FAILED", p.folder,
-                       detail.empty() ? std::format("git clone exited with code {}", r->exitCode) : detail};
+                       detail.empty() ? std::format("git clone exited with code {}", r->exitCode) : detail,
+                       r->output};
             }
         }
         report(progress, row);
@@ -338,10 +340,73 @@ std::vector<LocalFolder> listLocalFolders(const fs::path& dir) {
     return out;
 }
 
-std::string formatRow(const RepoResult& row, std::size_t statusWidth, std::size_t nameWidth) {
-    std::string status = "[" + row.status + "]";
-    std::string s = std::format("{:<{}} {:<{}} {}", status, statusWidth + 2, row.name, nameWidth, row.detail);
+namespace {
+
+void trimRight(std::string& s) {
     while (!s.empty() && s.back() == ' ') s.pop_back();
+}
+
+// The key line of a FAILED row's reason, for the list of failed repositories.
+std::string firstReason(const RepoResult& row) {
+    if (!row.output.empty()) {
+        auto text = explainGitFailure(row.output);
+        if (!text.lines.empty()) return text.lines.front();
+    }
+    return row.detail;
+}
+
+}  // namespace
+
+std::string formatRow(const RepoResult& row, std::size_t statusWidth, std::size_t nameWidth,
+                      const RowStyle& style) {
+    // The padding is counted on the plain tag, so colors never shift columns.
+    const std::string tag = "[" + row.status + "]";
+    const std::size_t tagWidth = std::max(statusWidth + 2, tag.size());
+    std::string s = paint(tag, toneFor(row.status), style.color) + std::string(tagWidth - tag.size() + 1, ' ');
+    if (row.status != "FAILED") {
+        std::string detail = row.detail;
+        if (style.brief && row.status == "OK" && !row.output.empty()) {
+            if (auto shortText = summarizeGitSuccess(row.output); !shortText.empty()) detail = shortText;
+        }
+        s += std::format("{:<{}} {}", row.name, nameWidth, detail);
+        trimRight(s);
+        return s;
+    }
+    s += row.name;
+    trimRight(s);
+    std::vector<std::string> reason;
+    std::string hint;
+    if (!row.output.empty()) {
+        if (style.brief) {
+            auto text = explainGitFailure(row.output);
+            reason = std::move(text.lines);
+            hint = std::move(text.hint);
+        } else {
+            reason = outputLines(row.output);
+        }
+    }
+    if (reason.empty() && !row.detail.empty()) reason.push_back(row.detail);
+    const std::string indent(tagWidth + 1, ' ');
+    for (const auto& line : reason) s += "\n" + indent + line;
+    if (!hint.empty()) s += "\n" + indent + "hint: " + hint;
+    return s;
+}
+
+std::string failedList(const std::vector<RepoResult>& rows, const RowStyle& style) {
+    std::size_t count = 0, width = 0;
+    for (const auto& r : rows) {
+        if (r.status != "FAILED") continue;
+        ++count;
+        width = std::max(width, r.name.size());
+    }
+    if (count == 0) return {};
+    std::string s = paint(std::format("Failed ({}):", count), Tone::Red, style.color) + "\n";
+    for (const auto& r : rows) {
+        if (r.status != "FAILED") continue;
+        std::string line = std::format("  {:<{}}  {}", r.name, width, firstReason(r));
+        trimRight(line);
+        s += line + "\n";
+    }
     return s;
 }
 
@@ -363,7 +428,7 @@ std::string summaryLine(const std::vector<RepoResult>& rows, const std::vector<R
 }
 
 std::string formatReport(const ReportInfo& info, const std::vector<RepoResult>& rows,
-                         const std::vector<RepoResult>& extras) {
+                         const std::vector<RepoResult>& extras, const RowStyle& style) {
     std::size_t statusWidth = 0, nameWidth = 0;
     for (const auto& r : rows) {
         statusWidth = std::max(statusWidth, r.status.size());
@@ -373,14 +438,15 @@ std::string formatReport(const ReportInfo& info, const std::vector<RepoResult>& 
     out += "Generated: " + nowUtcIso8601() + "\n";
     for (const auto& [k, v] : info.header) out += k + ": " + v + "\n";
     out += "\n";
-    for (const auto& r : rows) out += formatRow(r, statusWidth, nameWidth) + "\n";
+    for (const auto& r : rows) out += formatRow(r, statusWidth, nameWidth, style) + "\n";
     if (!extras.empty()) {
         std::size_t extraWidth = 0;
         for (const auto& e : extras) extraWidth = std::max(extraWidth, e.name.size());
         out += "\nExtra local git repositories not in the list:\n";
-        for (const auto& e : extras) out += formatRow(e, 5, extraWidth) + "\n";
+        for (const auto& e : extras) out += formatRow(e, 5, extraWidth, style) + "\n";
     }
     out += "\n" + summaryLine(rows, extras) + "\n";
+    if (const std::string failed = failedList(rows, style); !failed.empty()) out += "\n" + failed;
     return out;
 }
 

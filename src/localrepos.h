@@ -13,15 +13,23 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gitz {
 
 // One line of a report: "[STATUS] name  detail".
 struct RepoResult {
+    RepoResult() = default;
+    RepoResult(std::string status_, std::string name_, std::string detail_, std::string output_ = {})
+        : status(std::move(status_)), name(std::move(name_)), detail(std::move(detail_)), output(std::move(output_)) {}
+
     std::string status;  // OK, CLONED, EXISTS, FAILED, MISSING, NOT_A_GIT_REPO, ...
     std::string name;    // folder name (or path relative to the scanned folder)
-    std::string detail;
+    std::string detail;  // one line (git's message joined with " | " for git rows)
+    // What git printed, unchanged, for rows that ran git (pull OK / FAILED,
+    // clone FAILED). Terminals show a short form of it, report files all of it.
+    std::string output;
 };
 
 using Progress = std::function<void(const RepoResult&)>;
@@ -123,11 +131,27 @@ struct ReportInfo {
     std::string title;                                         // "GitHub Pull Report"
     std::vector<std::pair<std::string, std::string>> header;  // "Source list", "…"
 };
-// Plain-text report: header lines, one row per repository, ending with a Summary line.
+// How rows are printed.
+struct RowStyle {
+    bool color = false;  // ANSI colors on the status tag (terminals only)
+    // Terminal form: a FAILED row shows the key line(s) of git's message and
+    // a hint; a pulled OK row shows a short "Fast-forward, 1 file changed".
+    // Otherwise (report files) a FAILED row shows all of git's message.
+    bool brief = false;
+};
+
+// Report: header lines, one row per repository, a Summary line and, when
+// any repository failed, the list of failed ones. With the default style it
+// is plain text (report files).
 std::string formatReport(const ReportInfo& info, const std::vector<RepoResult>& rows,
-                         const std::vector<RepoResult>& extras = {});
+                         const std::vector<RepoResult>& extras = {}, const RowStyle& style = {});
 std::string summaryLine(const std::vector<RepoResult>& rows, const std::vector<RepoResult>& extras = {});
-// "[STATUS]  name  detail" with the given column widths.
-std::string formatRow(const RepoResult& row, std::size_t statusWidth, std::size_t nameWidth);
+// "[STATUS]  name  detail" with the given column widths. A FAILED row is
+// "[FAILED]  name" with its reason on the following, indented lines.
+std::string formatRow(const RepoResult& row, std::size_t statusWidth, std::size_t nameWidth,
+                      const RowStyle& style = {});
+// "Failed (N):" and one line per FAILED row (name and the key line of its
+// reason), ending with a newline; "" when nothing failed.
+std::string failedList(const std::vector<RepoResult>& rows, const RowStyle& style = {});
 
 }  // namespace gitz

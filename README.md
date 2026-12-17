@@ -305,9 +305,16 @@ gitz clone --from D:\old\urls.txt --dir D:\src
 Existing folders are never touched (EXISTS). For each repository gitz runs `git clone -- <URL> <name>` in the target folder. The exit code is 1 when at least one clone FAILED.
 
 ```
-[CLONED]      alpha
+[CLONED]      alpha https://github.com/rojarsmith/alpha.git
 [EXISTS]      beta  folder already exists
-[FAILED]      gamma fatal: Could not read from remote repository.
+[FAILED]      gamma
+              Repository not found on the remote
+              hint: it may have been renamed or deleted, or this account lost access
+
+Cloned 1 repositories, 1 failed (1 already present).
+
+Failed (1):
+  gamma  Repository not found on the remote
 ```
 
 The ssh URLs need an SSH key that GitHub accepts for your account. If you have none, use `--protocol https` or `gitz config protocol https`.
@@ -331,11 +338,18 @@ Source list: D:\work\my-repos\.gitz\cache\rojarsmith.json (saved list, 3 entries
 Target directory: D:\work\my-repos\repos
 Jobs: 1 at a time
 
-[OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +-
-[FAILED] beta  error: Your local changes to the following files would be overwritten by merge: | f.txt | ...
+[OK]     alpha Updating 3097302..39ff70b | Fast-forward | f.txt | 2 +- | 1 file changed, 1 insertion(+), 1 deletion(-)
+[FAILED] beta
+         error: Your local changes to the following files would be overwritten by merge:
+             f.txt
+         Please commit your changes or stash them before you merge.
+         Aborting
 [OK]     gamma Already up to date.
 
 Summary: 1 FAILED, 2 OK
+
+Failed (1):
+  beta  Uncommitted changes would be overwritten: f.txt
 ```
 
 `--all` searches sub-folders too, skips symbolic links, and does not look inside a repository it found.
@@ -352,6 +366,42 @@ With more than one job:
 - A failing repository never stops the others. Only a problem that affects every repository (for example, git is not installed) stops the run.
 - git and ssh cannot ask questions, because several prompts at once would fight over the keyboard. gitz gives git an empty input, sets `GIT_TERMINAL_PROMPT=0`, and runs ssh with `-o BatchMode=yes`. So use a key in ssh-agent (or one without a passphrase) for ssh URLs, and a credential helper (Git Credential Manager on Windows) for https URLs. A repository that needs a typed password fails with git's message, and gitz suggests `-j 1`.
 - gitz does not change ssh when you chose the ssh command yourself: `GIT_SSH_COMMAND` or `GIT_SSH` in the environment, or `core.sshCommand` in git's settings for that repository.
+
+#### What the screen shows, and what the report keeps
+
+On the screen, each row's status is colored: OK and CLONED green, FAILED red, and the statuses that need a look (SKIPPED, MISSING, NOT_A_GIT_REPO, NO_REMOTE, REMOTE_MISMATCH, EXTRA) yellow. A FAILED row puts the reason on the lines below it, cut down to the line or two of git's message that matter, with a hint when gitz recognises the problem. After the summary, the failed repositories are listed again, so you do not have to scroll back. This is `gitz pull -j 8` in PowerShell (without the colors):
+
+```
+Pulling 4 repositories, up to 8 at a time ...
+[FAILED]         storage
+                 Uncommitted changes would be overwritten: README.md
+                 hint: commit or stash them (git stash) in that folder, then pull again
+[OK]             stm32-knight        Already up to date.
+[FAILED]         stream-relay-nodejs
+                 kex_exchange_identification: read: Software caused connection abort
+                 hint: network or connection problem; run the command again
+[OK]             to-mdx              Fast-forward, 1 file changed, 1 insertion(+), 1 deletion(-)
+
+Summary: 2 FAILED, 2 OK
+
+Failed (2):
+  storage              Uncommitted changes would be overwritten: README.md
+  stream-relay-nodejs  kex_exchange_identification: read: Software caused connection abort
+Report saved to D:\work\my-repos\.gitz\reports\pull.txt
+```
+
+Before, the same two failures were one long line each, with git's lines joined by ` | `.
+
+The report file (`.gitz\reports\pull.txt`) is plain text with no color codes, and keeps all of git's message under each FAILED row, as in the example above.
+
+When colors are used:
+
+- `--color auto` (the default): only when the output goes to a terminal. Output redirected to a file (`gitz pull > out.txt`) or piped to another program gets none. Setting the `NO_COLOR` environment variable (to anything but empty) or `TERM=dumb` turns them off.
+- `--color always` or `--color never` decides it for one run (`--color=always` works too). Like `-C`, it can go anywhere on the command line, and it wins over `NO_COLOR`.
+
+On Windows, gitz turns on the console's support for colors (virtual terminal mode) when it starts. This works in Windows PowerShell 5.1 and PowerShell 7 on Windows 10 and 11, in cmd.exe, and in Windows Terminal; gitz switches the console back when it ends. On an older console that does not support it, gitz prints without colors. In Git Bash, gitz recognises its terminal and uses colors too. The output stays plain ASCII (no box-drawing characters or emoji), so it shows correctly with any console code page, such as cp950.
+
+How gitz shortens git's message: it recognises local changes or untracked files that would be overwritten (and lists the files), merge conflicts, branches that have diverged, a branch without an upstream, refused SSH keys, an unknown host key, a password that could not be asked for, a repository that is not found, and network or connection errors. For anything else it shows git's `error:` and `fatal:` lines. It reads git's English messages; with git set to another language, it shows git's own first lines instead.
 
 ### 3.7 Check the folder against the list
 
@@ -462,6 +512,7 @@ src/
   github.*            GitHub API: user vs. organization, pagination, deploy keys, /meta, error messages
   repolist.*          reading and writing repository lists, parsing GitHub URLs
   localrepos.*        clone / pull / check over a folder, and the report format
+  terminal.*          colors on the screen, and short explanations of git's errors
   deploykey.*         ssh key files, ~/.ssh/config and known_hosts
   runner.h / runner.cpp  running git and ssh-keygen (interface, Windows argument quoting)
   runner_win.cpp      Windows implementation (CreateProcessW)

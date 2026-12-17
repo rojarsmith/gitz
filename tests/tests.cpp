@@ -14,6 +14,7 @@
 #include "localrepos.h"
 #include "runner.h"
 #include "repolist.h"
+#include "terminal.h"
 #include "utf8.h"
 #include "workspace.h"
 
@@ -219,9 +220,11 @@ struct CliRun {
     std::string err;
 };
 CliRun runCli(const std::vector<std::string>& args, const fs::path& cwd, FakeHttp* http,
-              std::map<std::string, std::string> envVars = {}, ProcessRunner* runner = nullptr) {
+              std::map<std::string, std::string> envVars = {}, ProcessRunner* runner = nullptr,
+              bool colorTerminal = false) {
     Environment env;
     env.hostname = "testbox";
+    env.colorTerminal = colorTerminal;
     env.makeRunner = [runner]() -> std::unique_ptr<ProcessRunner> {
         if (!runner) return makeDefaultProcessRunner();
         struct Forward final : ProcessRunner {
@@ -1094,10 +1097,12 @@ TEST(localrepos_report_format) {
                                           {{"EXTRA", "old", "remote: git@github.com:o/old.git"}});
     CHECK(contains(text, "GitHub Pull Report\nGenerated: "));
     CHECK(contains(text, "Source list: x.txt (3 entries)\n"));
-    CHECK(contains(text, "[FAILED]  bad     error: local changes\n"));
+    // A FAILED row puts its reason on the next line, indented under the name.
+    CHECK(contains(text, "[FAILED]  bad\n          error: local changes\n"));
     CHECK(contains(text, "[OK]      ok-repo Fast-forward\n"));
     CHECK(contains(text, "Extra local git repositories not in the list:\n[EXTRA] old remote:"));
-    CHECK(contains(text, "Summary: 1 FAILED, 1 MISSING, 1 OK, 1 EXTRA\n"));
+    CHECK(contains(text, "Summary: 1 FAILED, 1 MISSING, 1 OK, 1 EXTRA\n\nFailed (1):\n  bad  error: local changes\n"));
+    CHECK(!contains(text, "\x1b"));
 }
 
 // ------------------------------------------------------- github additions --
@@ -1283,8 +1288,9 @@ TEST(cli_clone_runs_git_and_reports_failures) {
         CHECK_EQ(pathToUtf8(runner.calls[0].cwd), pathToUtf8(o.ws / "repos"));
     }
     CHECK(contains(r.out, "[CLONED]      alpha"));
-    CHECK(contains(r.out, "[FAILED]      beta  fatal: Could not read from remote repository."));
+    CHECK(contains(r.out, "[FAILED]      beta\n              fatal: Could not read from remote repository.\n"));
     CHECK(contains(r.out, "Cloned 1 repositories, 1 failed"));
+    CHECK(contains(r.out, "failed (0 already present).\n\nFailed (1):\n  beta  fatal: Could not read from remote repository.\n"));
 
     // git missing on PATH stops the command with a clear message.
     FakeRunner noGit;
@@ -1331,7 +1337,17 @@ TEST(cli_pull_report_and_exit_code) {
     const std::string report = readFile(o.ws / ".gitz" / "reports" / "pull.txt");
     CHECK(contains(report, "GitHub Pull Report"));
     CHECK(contains(report, "[OK]             alpha Already up to date."));
-    CHECK(contains(report, "[FAILED]         beta  error: Your local changes"));
+    // The report file keeps all of git's message, under the row.
+    CHECK(contains(report, "[FAILED]         beta\n"
+                           "                 error: Your local changes to the following files would be overwritten by merge:\n"
+                           "                     shared.txt\n"));
+    CHECK(contains(report, "Failed (1):\n  beta  Uncommitted changes would be overwritten: shared.txt\n"));
+    // The terminal shows the short form with a hint, and the list again at the end.
+    CHECK(contains(r.out, "[FAILED]         beta\n"
+                          "                 Uncommitted changes would be overwritten: shared.txt\n"
+                          "                 hint: commit or stash them"));
+    CHECK(contains(r.out, "Summary: 1 FAILED, 1 NOT_A_GIT_REPO, 1 OK\n\nFailed (1):\n  beta  Uncommitted changes"));
+    CHECK(!contains(r.out, "\x1b"));  // not a terminal: no colors
     CHECK(contains(report, "[NOT_A_GIT_REPO] old"));
     CHECK(contains(report, "Summary: 1 FAILED, 1 NOT_A_GIT_REPO, 1 OK"));
     CHECK(contains(r.out, "Report saved to"));
@@ -1343,6 +1359,152 @@ TEST(cli_pull_report_and_exit_code) {
     CHECK(contains(readFile(o.ws / "my-pull.txt"), "(ff-only)"));
     CHECK(contains(readFile(o.ws / "my-pull.txt"), "[MISSING]"));
     CHECK_EQ(runCli({"pull", "--report", "x", "--no-report"}, o.ws, &o.http, {}, &runner).code, kExitUsage);
+}
+
+// ---------------------------------------------------------------- terminal --
+
+TEST(terminal_color_choice) {
+    CHECK(parseColorMode("auto") == ColorMode::Auto);
+    CHECK(parseColorMode("always") == ColorMode::Always);
+    CHECK(parseColorMode("never") == ColorMode::Never);
+    CHECK(!parseColorMode("yes").has_value());
+    CHECK(!parseColorMode("").has_value());
+    const std::optional<std::string> none;
+    CHECK(useColor(ColorMode::Auto, true, none, none));
+    CHECK(!useColor(ColorMode::Auto, false, none, none));          // redirected or piped
+    CHECK(!useColor(ColorMode::Auto, true, std::string("1"), none));  // NO_COLOR
+    CHECK(useColor(ColorMode::Auto, true, std::string(""), none));    // empty NO_COLOR counts as unset
+    CHECK(!useColor(ColorMode::Auto, true, none, std::string("dumb")));
+    CHECK(useColor(ColorMode::Auto, true, none, std::string("xterm-256color")));
+    CHECK(useColor(ColorMode::Always, false, std::string("1"), std::string("dumb")));
+    CHECK(!useColor(ColorMode::Never, true, none, none));
+
+    CHECK_EQ(paint("[OK]", Tone::Green, true), std::string("\x1b[32m[OK]\x1b[0m"));
+    CHECK_EQ(paint("[FAILED]", Tone::Red, true), std::string("\x1b[1;31m[FAILED]\x1b[0m"));
+    CHECK_EQ(paint("[MISSING]", Tone::Yellow, true), std::string("\x1b[33m[MISSING]\x1b[0m"));
+    CHECK_EQ(paint("[OK]", Tone::Green, false), std::string("[OK]"));
+    CHECK_EQ(paint("[EXISTS]", Tone::None, true), std::string("[EXISTS]"));
+    CHECK(toneFor("OK") == Tone::Green);
+    CHECK(toneFor("CLONED") == Tone::Green);
+    CHECK(toneFor("FAILED") == Tone::Red);
+    for (const char* s : {"SKIPPED", "MISSING", "NOT_A_GIT_REPO", "NO_REMOTE", "REMOTE_MISMATCH", "EXTRA"}) {
+        CHECK(toneFor(s) == Tone::Yellow);
+    }
+    CHECK(toneFor("EXISTS") == Tone::None);
+    CHECK(toneFor("WOULD_CLONE") == Tone::None);
+}
+
+TEST(terminal_explains_git_failures) {
+    // The two failures in the user's screenshot, as git prints them.
+    auto t = explainGitFailure("Updating 63f51a5..99f2025\n"
+                               "error: Your local changes to the following files would be overwritten by merge:\n"
+                               "\tREADME.md\n"
+                               "Please commit your changes or stash them before you merge.\n"
+                               "Aborting\n");
+    CHECK(t.lines == std::vector<std::string>{"Uncommitted changes would be overwritten: README.md"});
+    CHECK(contains(t.hint, "stash"));
+    t = explainGitFailure("kex_exchange_identification: read: Software caused connection abort\r\n"
+                          "banner exchange: Connection to 20.27.177.113 port 22: Software caused connection abort\r\n"
+                          "fatal: Could not read from remote repository.\n\n"
+                          "Please make sure you have the correct access rights\n"
+                          "and the repository exists.\n");
+    CHECK(t.lines == std::vector<std::string>{"kex_exchange_identification: read: Software caused connection abort"});
+    CHECK(contains(t.hint, "network"));
+
+    t = explainGitFailure("error: The following untracked working tree files would be overwritten by merge:\n"
+                          "\ta.txt\n\tb.txt\nPlease move or remove them before you merge.\nAborting\n");
+    CHECK(t.lines == std::vector<std::string>{"Untracked files would be overwritten: a.txt, b.txt"});
+    t = explainGitFailure("error: Your local changes to the following files would be overwritten by merge:\n"
+                          "\t1\n\t2\n\t3\n\t4\n\t5\n\t6\n\t7\nAborting\n");
+    CHECK(t.lines == std::vector<std::string>{"Uncommitted changes would be overwritten: 1, 2, 3, 4, 5 and 2 more"});
+    t = explainGitFailure("Auto-merging x.txt\nCONFLICT (content): Merge conflict in x.txt\n"
+                          "Automatic merge failed; fix conflicts and then commit the result.\n");
+    CHECK(t.lines == std::vector<std::string>{"Merge conflict in x.txt"});
+    CHECK(contains(t.hint, "merge --abort"));
+    t = explainGitFailure("hint: Diverging branches can't be fast-forwarded\nfatal: Not possible to fast-forward, aborting.\n");
+    CHECK(t.lines == std::vector<std::string>{"Local and remote branches have diverged"});
+    t = explainGitFailure("There is no tracking information for the current branch.\nPlease specify which branch.\n");
+    CHECK(t.lines == std::vector<std::string>{"The current branch has no upstream branch"});
+    t = explainGitFailure("ERROR: Repository not found.\nfatal: Could not read from remote repository.\n");
+    CHECK(t.lines == std::vector<std::string>{"Repository not found on the remote"});
+    t = explainGitFailure("fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com\n");
+    CHECK(contains(t.lines.at(0), "Could not resolve host"));
+    t = explainGitFailure("fatal: could not read Username for 'https://github.com': terminal prompts disabled\n");
+    CHECK(contains(t.hint, "credential helper"));
+
+    // Unknown problems: git's error lines, without the noise around them.
+    t = explainGitFailure("From github.com:o/r\nerror: cannot lock ref 'refs/remotes/origin/main'\n"
+                          "fatal: Could not read from remote repository.\n");
+    CHECK(t.lines == std::vector<std::string>{"error: cannot lock ref 'refs/remotes/origin/main'"});
+    CHECK(t.hint.empty());
+    t = explainGitFailure("fatal: Could not read from remote repository.\n");
+    CHECK(t.lines == std::vector<std::string>{"fatal: Could not read from remote repository."});
+    t = explainGitFailure("something odd happened\n");
+    CHECK(t.lines == std::vector<std::string>{"something odd happened"});
+    CHECK(explainGitFailure(" \n\n").lines.empty());
+    t = explainGitFailure("error: " + std::string(400, 'x') + "\n");
+    CHECK(t.lines.at(0).size() <= 203 && t.lines.at(0).ends_with("..."));
+}
+
+TEST(terminal_summarizes_successful_pulls) {
+    CHECK_EQ(summarizeGitSuccess("Already up to date.\n"), std::string("Already up to date."));
+    CHECK_EQ(summarizeGitSuccess("Updating a..b\nFast-forward\n README.md | 2 +-\n"
+                                 " 1 file changed, 1 insertion(+), 1 deletion(-)\n"),
+             std::string("Fast-forward, 1 file changed, 1 insertion(+), 1 deletion(-)"));
+    CHECK_EQ(summarizeGitSuccess("Merge made by the 'ort' strategy.\n x | 1 +\n 1 file changed, 1 insertion(+)\n"),
+             std::string("Merged, 1 file changed, 1 insertion(+)"));
+    CHECK_EQ(summarizeGitSuccess(""), std::string(""));
+    CHECK((outputLines("a\n\tb\n\n  c  \r\n") == std::vector<std::string>{"a", "    b", "    c"}));
+    CHECK((outputLines("1\n2\n3\n4\n5\n", 2) == std::vector<std::string>{"1", "2", "... (3 more lines)"}));
+}
+
+TEST(cli_color_option) {
+    OctoWorkspace o;
+    fs::create_directories(o.ws / "repos" / "alpha" / ".git");
+    fs::create_directories(o.ws / "repos" / "beta" / ".git");
+    fs::create_directories(o.ws / "repos" / "old");  // not a git repo
+    FakeRunner runner;
+    runner.handler = [](const std::vector<std::string>&, const fs::path& cwd) -> std::expected<ProcessResult, std::string> {
+        if (cwd.filename() == "beta") return ProcessResult{1, "fatal: Not possible to fast-forward, aborting.\n"};
+        return ProcessResult{0, "Already up to date.\n"};
+    };
+    const std::string red = "\x1b[1;31m[FAILED]\x1b[0m", green = "\x1b[32m[OK]\x1b[0m",
+                      yellow = "\x1b[33m[NOT_A_GIT_REPO]\x1b[0m";
+
+    // --color always: colored tags, the columns still line up.
+    auto r = runCli({"--color=always", "pull"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.out, green + "             alpha Already up to date."));
+    CHECK(contains(r.out, red + "         beta\n                 Local and remote branches have diverged\n"));
+    CHECK(contains(r.out, yellow + " old"));
+    CHECK(contains(r.out, "\x1b[1;31mFailed (1):\x1b[0m\n  beta  Local and remote branches have diverged\n"));
+    // The report file never gets colors.
+    CHECK(!contains(readFile(o.ws / ".gitz" / "reports" / "pull.txt"), "\x1b"));
+
+    // auto (the default) colors a terminal only, and never with NO_COLOR.
+    r = runCli({"pull", "--no-report"}, o.ws, &o.http, {}, &runner, true);
+    CHECK(contains(r.out, red));
+    r = runCli({"pull", "--no-report"}, o.ws, &o.http, {}, &runner, false);
+    CHECK(!contains(r.out, "\x1b"));
+    r = runCli({"pull", "--no-report"}, o.ws, &o.http, {{"NO_COLOR", "1"}}, &runner, true);
+    CHECK(!contains(r.out, "\x1b"));
+    r = runCli({"pull", "--no-report", "--color", "never"}, o.ws, &o.http, {}, &runner, true);
+    CHECK(!contains(r.out, "\x1b"));
+    CHECK(contains(r.out, "[FAILED]         beta\n"));
+    r = runCli({"--color", "always", "pull", "--no-report"}, o.ws, &o.http, {{"NO_COLOR", "1"}}, &runner);
+    CHECK(contains(r.out, red));
+
+    // check colors its rows too; check.txt stays plain.
+    r = runCli({"check", "--color=always"}, o.ws, &o.http, {}, &runner);
+    CHECK(contains(r.out, yellow));
+    CHECK(!contains(readFile(o.ws / ".gitz" / "reports" / "check.txt"), "\x1b"));
+
+    // Bad values are usage errors.
+    r = runCli({"--color=rainbow", "pull"}, o.ws, &o.http, {}, &runner);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "--color must be auto, always or never"));
+    CHECK_EQ(runCli({"pull", "--color"}, o.ws, &o.http, {}, &runner).code, kExitUsage);
+    CHECK(contains(runCli({"--help"}, o.ws, &o.http).out, "--color auto|always|never"));
 }
 
 TEST(cli_pull_all_finds_nested_repos) {
@@ -1429,15 +1591,21 @@ TEST(cli_pull_jobs_parallel_keeps_order) {
     const std::string report = readFile(f.ws() / ".gitz" / "reports" / "pull.txt");
     CHECK(contains(report, "Jobs: 4 at a time"));
     std::size_t lastOut = 0, lastReport = 0;
+    // " rN " or " rN" at the end of a line (FAILED rows).
+    const auto findName = [](const std::string& text, int i) {
+        return std::min(text.find(std::format(" r{} ", i)), text.find(std::format(" r{}\n", i)));
+    };
     for (int i = 1; i <= 9; ++i) {
-        const std::string name = std::format(" r{} ", i);
-        const auto o = r.out.find(name), p = report.find(name);
+        const auto o = findName(r.out, i), p = findName(report, i);
         CHECK(o != std::string::npos && o > lastOut);
         CHECK(p != std::string::npos && p > lastReport);
         lastOut = o;
         lastReport = p;
     }
-    CHECK(contains(report, "[FAILED]  r3 git@github.com: Permission denied (publickey). | fatal: Could not read"));
+    CHECK(contains(report, "[FAILED]  r3\n          git@github.com: Permission denied (publickey).\n"
+                           "          fatal: Could not read from remote repository.\n"));
+    CHECK(contains(r.out, "                 git@github.com: Permission denied (publickey).\n"
+                          "                 hint: add your SSH key to GitHub"));
     CHECK(contains(r.err, "add your SSH key") || contains(r.err, "Add your SSH key"));
     CHECK(contains(report, "[MISSING] r9"));
     CHECK(contains(report, "Summary: 1 FAILED, 1 MISSING, 7 OK"));
@@ -1532,8 +1700,9 @@ TEST(cli_pull_all_parallel) {
     auto r = runCli({"pull", "--all", "--dir", "root", "--jobs", "4"}, tmp.path, &http, {}, &runner);
     CHECK_EQ(r.code, kExitOk);
     CHECK(contains(r.out, "Pulling 4 repositories, up to 4 at a time"));
-    const auto a = r.out.find(" a Already"), b = r.out.find(" b Already"), c = r.out.find(" group/c Already"),
-               d = r.out.find(" group/d Already");
+    // Names padded to one column (the longest is group/c).
+    const auto a = r.out.find(" a       Already"), b = r.out.find(" b       Already"),
+               c = r.out.find(" group/c Already"), d = r.out.find(" group/d Already");
     CHECK(a != std::string::npos && a < b && b < c && c < d && d != std::string::npos);
 }
 
@@ -1796,6 +1965,10 @@ TEST(git_clone_pull_check_end_to_end) {
     CHECK(contains(report, "local changes"));
     CHECK(contains(report, "[MISSING] gamma"));
     CHECK_EQ(readFile(ws / "repos" / "alpha" / "shared.txt"), std::string("v2\n"));
+    // On screen: git's real messages, shortened.
+    CHECK(contains(r.out, "alpha Fast-forward, 1 file changed"));
+    CHECK(contains(r.out, "Uncommitted changes would be overwritten: shared.txt\n"));
+    CHECK(contains(r.out, "Failed (1):\n  beta"));
 
     // The same pull four at a time gives the same rows in the same order.
     remotes.pushChange("alpha", "v2b\n");

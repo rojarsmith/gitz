@@ -15,3 +15,7 @@ A workspace setting `token-source`: `env` (default, the three environment variab
 ### Done on main: a list without private repositories does not replace one with them
 
 When the saved list has `"includes_private": true` and a new fetch has no private repositories (no token, `--no-token`, or a token of another account), gitz does not save it and stops with an explanation. This covers `gitz list --save`, `--refresh` on `clone`, `pull` and `check`, and the fetch after a saved list does not hold what `visibility` asks for. `--force` replaces the list anyway. `visibility` `public` is never stopped: `list --save` saves the public list on purpose, and `clone`, `pull` and `check` use the fetched list for that run while keeping the saved one. Lists saved by 1.1.0 (no `"visibility"` field) count as `all`. Details in README section 3.4.1.
+
+### Done on main: easier-to-read clone, pull and check output
+
+Status tags are colored on a terminal (OK green, FAILED red, warnings yellow), with `--color auto|always|never` and `NO_COLOR`; output redirected to a file or a pipe gets no colors, and on Windows gitz turns on the console's color mode. A FAILED row puts its reason on indented lines below it, shortened to the key line of git's message plus a hint, and the failed repositories are listed again after the summary. Report files stay plain text and now keep git's whole message under each FAILED row. ASCII only. Details in README section 3.6.

@@ -1,6 +1,7 @@
 // gitz entry point: wires the real environment (process cwd, environment
 // variables, platform HTTP client, process runner) into gitz::run().
 #include "cli.h"
+#include "terminal.h"
 #include "utf8.h"
 
 #include <cstdlib>
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
         env.makeHttp = gitz::makeDefaultHttpClient;
         env.makeRunner = gitz::makeDefaultProcessRunner;
         env.hostname = computerName();
+        env.colorTerminal = gitz::prepareColorTerminal();
         return gitz::run(gitz::utf8Args(argc, argv), env, std::cout, std::cerr);
     } catch (const std::exception& e) {
         std::cerr << "gitz: internal error: " << e.what() << "\n";
