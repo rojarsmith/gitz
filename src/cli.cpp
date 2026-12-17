@@ -1073,9 +1073,9 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
         info.header.push_back({"Source list", "every git repository under the folder (--all)"});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
         info.header.push_back({"Jobs", jobsText});
-        const auto found = findGitRepos(*dir);
-        for (const fs::path& p : found) widen(pathToUtf8(p.lexically_relative(*dir)).size());
-        startLine([&] { return found.size(); });
+        const auto repoDirs = findGitRepos(*dir);
+        for (const fs::path& p : repoDirs) widen(pathToUtf8(p.lexically_relative(*dir)).size());
+        startLine([&] { return repoDirs.size(); });
         rows = pullAllUnder(*dir, options, *runner, progress);
     } else {
         auto src = loadSource(*common, env, cwd, ws, "pull", err);
