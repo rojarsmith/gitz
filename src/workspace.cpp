@@ -51,7 +51,7 @@ static json toJson(const WorkspaceConfig& c) {
         {"name", c.name},
         {"repos_dir", c.reposDir},
         {"github", {{"api_url", c.githubApiUrl}, {"default_owner", c.defaultOwner}, {"affiliation", c.affiliation},
-                    {"visibility", c.visibility}}},
+                    {"visibility", c.visibility}, {"token_source", c.tokenSource}}},
         {"clone_protocol", c.cloneProtocol},
         {"pull_jobs", c.pullJobs},
         {"created_at", c.createdAt},
@@ -82,6 +82,7 @@ std::expected<WorkspaceConfig, std::string> loadConfig(const fs::path& file) {
         c.defaultOwner = gh->value("default_owner", std::string{});
         c.affiliation = gh->value("affiliation", std::string{"owner"});
         c.visibility = gh->value("visibility", std::string{"all"});
+        c.tokenSource = gh->value("token_source", std::string{"env"});
     }
     c.cloneProtocol = j.value("clone_protocol", std::string{"ssh"});
     if (auto jobs = j.find("pull_jobs"); jobs != j.end()) {
@@ -93,6 +94,7 @@ std::expected<WorkspaceConfig, std::string> loadConfig(const fs::path& file) {
     }
     if (c.affiliation.empty()) c.affiliation = "owner";
     if (c.visibility.empty()) c.visibility = "all";
+    if (c.tokenSource.empty()) c.tokenSource = "env";
     if (c.cloneProtocol.empty()) c.cloneProtocol = "ssh";
     if (c.githubApiUrl.empty()) c.githubApiUrl = kDefaultApiUrl;
     if (c.reposDir.empty()) c.reposDir = "repos";

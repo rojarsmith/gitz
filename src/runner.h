@@ -25,6 +25,9 @@ struct RunOptions {
     // Used when several programs run at the same time, so they never compete
     // for the keyboard.
     bool noStdin = false;
+    // Send the program's stderr to the null device, so `output` holds its
+    // stdout only. Used when the output is a value to read (gh auth token).
+    bool discardStderr = false;
     // Environment variables to set (or replace) for this program only.
     std::vector<std::pair<std::string, std::string>> env;
 };
@@ -32,6 +35,7 @@ struct RunOptions {
 struct ProcessResult {
     int exitCode = 0;
     std::string output;  // stdout and stderr together, in the order written
+                         // (stdout only with RunOptions::discardStderr)
 };
 
 class ProcessRunner {

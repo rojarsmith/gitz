@@ -33,7 +33,8 @@ Usage:
       --api-url URL                  GitHub API URL (default: https://api.github.com)
 
   gitz config [KEY [VALUE]]        Show or change a workspace setting
-      keys: name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility
+      keys: name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility,
+            token-source (env or gh: see Token below)
 
   gitz list [ACCOUNT] [options]    List every repository of a GitHub user or organization
       ACCOUNT                        Defaults to the workspace's owner
@@ -44,12 +45,14 @@ Usage:
                                      setting visibility, or all); private needs a token
       --save                         Save the list into the workspace (.gitz/cache/ACCOUNT.json);
                                      clone, pull and check use it
+      --force                        With --save: replace a saved list that has private repositories
+                                     even though this one has none (for example, no token)
       --export FILE                  Also write "public|private URL" lines
       --affiliation LIST             Your own account only: owner, collaborator, organization_member
                                      (comma-separated; default: workspace setting, or owner)
       --per-page N                   Repositories per API request, 1-100 (default: 100)
       --protocol ssh|https           URLs for --export (default: workspace setting, or ssh)
-      --no-token                     Ignore GITHUB_TOKEN and call the API anonymously
+      --no-token                     Use no token (ignore the variables and token-source)
       --api-url URL                  GitHub API URL (default: workspace setting or api.github.com)
 
   gitz clone [ACCOUNT] [options]   Clone every listed repository that is not in the folder yet
@@ -71,6 +74,8 @@ Usage:
       --from FILE                    Repository list file instead of the saved list or GitHub:
                                      a gitz list (JSON) or lines of "URL" / "public|private URL"
       --refresh                      Fetch the list from GitHub again (and save it in the workspace)
+      --force                        Save a fetched list even when it would drop the private
+                                     repositories of the saved one (as for list --save --force)
       --dir DIR                      Folder with the clones (default: the workspace's repos folder)
       --report FILE                  Where pull and check write their report
                                      (default: .gitz/reports/pull.txt or check.txt in the workspace)
@@ -105,8 +110,14 @@ Which workspace: gitz uses the workspace that contains the current folder (or -C
 When there is none, it uses the folder in GITZ_WORKSPACE, if that variable is set.
 
 Token (optional for list/clone/pull/check, needed for deploy-key): set GITZ_GITHUB_TOKEN,
-GITHUB_TOKEN or GH_TOKEN (first one found wins). Without a token only public repositories
-are listed, at most 60 API requests per hour.
+GITHUB_TOKEN or GH_TOKEN (first one found wins). With the workspace setting token-source gh
+(gitz config token-source gh), gitz asks the GitHub CLI (gh auth token) when none is set,
+and stops with an error if gh is missing or not signed in. Without a token only public
+repositories are listed, at most 60 API requests per hour.
+
+A saved list with private repositories is never replaced by one without them (for example,
+fetched without a token): list --save, --refresh and a new fetch stop instead. --force
+replaces it anyway.
 
 Exit codes: 0 done, 1 failed (for clone and pull: at least one repository failed), 2 bad usage.
 )";
@@ -167,7 +178,7 @@ private:
 
 struct TokenInfo {
     std::string token;
-    std::string source;  // environment variable name
+    std::string source;  // environment variable name, or "gh"
 };
 
 TokenInfo findToken(const Environment& env) {
@@ -175,6 +186,83 @@ TokenInfo findToken(const Environment& env) {
         if (auto v = env.getenv(var); v && !v->empty()) return {*v, var};
     }
     return {};
+}
+
+// Where the GitHub token comes from (setting token-source).
+//   env: only GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN (the default).
+//   gh:  those variables first; when none is set, gitz runs
+//        "gh auth token --hostname HOST" (the GitHub CLI's stored login).
+enum class TokenSource { Env, Gh };
+
+std::optional<TokenSource> parseTokenSource(const std::string& text) {
+    const std::string t = toLower(text);
+    if (t == "env") return TokenSource::Env;
+    if (t == "gh") return TokenSource::Gh;
+    return std::nullopt;
+}
+
+const char* tokenSourceName(TokenSource s) { return s == TokenSource::Gh ? "gh" : "env"; }
+
+std::expected<TokenSource, std::string> tokenSourceFor(const std::optional<Workspace>& ws) {
+    const std::string text = ws ? ws->config.tokenSource : "env";
+    if (auto s = parseTokenSource(text)) return *s;
+    return std::unexpected("the workspace setting token-source must be env or gh (got '" + text +
+                           "'); fix it with: gitz config token-source env");
+}
+
+// What to tell someone who has no token: how to set one.
+std::string tokenHint(const std::optional<Workspace>& ws) {
+    std::string hint = "set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN";
+    if (tokenSourceFor(ws).value_or(TokenSource::Env) == TokenSource::Env) {
+        hint += ", or let gitz take the token from the GitHub CLI: gitz config token-source gh";
+    }
+    return hint;
+}
+
+// Runs "gh auth token" for the host of `apiUrl`. The token is only kept in
+// memory; it is never printed or written to a file. Fails, rather than
+// returning no token, when gh is missing or not signed in: a quiet fallback
+// would list public repositories only.
+std::expected<TokenInfo, std::string> tokenFromGh(const Environment& env, const std::string& apiUrl) {
+    const std::string host = webHostFromApiUrl(apiUrl);
+    const std::string login = "gh auth login --hostname " + host;
+    const std::string other = "Or set GH_TOKEN, or go back to environment variables only with "
+                              "'gitz config token-source env'.";
+    RunOptions o;
+    o.noStdin = true;         // gh must never wait for the keyboard
+    o.discardStderr = true;   // stdout holds the token and nothing else
+    o.env = {{"GH_PROMPT_DISABLED", "1"}, {"GH_NO_UPDATE_NOTIFIER", "1"}};
+    auto runner = env.makeRunner();
+    auto r = runner->run({"gh", "auth", "token", "--hostname", host}, env.cwd, o);
+    if (!r) {
+        return std::unexpected("token-source gh: cannot run the GitHub CLI (" + r.error() +
+                               "). Install it from https://cli.github.com and sign in with: " + login + ". " + other);
+    }
+    if (r->exitCode != 0) {
+        return std::unexpected(std::format("token-source gh: the GitHub CLI has no token for {} ('gh auth token' "
+                                           "exited with {}). Sign in with: {} (or see 'gh auth status'). {}",
+                                           host, r->exitCode, login, other));
+    }
+    std::string token = r->output;
+    while (!token.empty() && (token.back() == '\n' || token.back() == '\r' || token.back() == ' ')) token.pop_back();
+    const bool plain = !token.empty() && std::ranges::all_of(token, [](char ch) { return ch > ' ' && ch < 127; });
+    if (!plain) {
+        return std::unexpected("token-source gh: 'gh auth token --hostname " + host +
+                               "' did not print a token. Check 'gh auth status'. " + other);
+    }
+    return TokenInfo{std::move(token), "gh"};
+}
+
+// The token for a GitHub call: none with --no-token; else the environment
+// variables; else, with token-source gh, the GitHub CLI.
+std::expected<TokenInfo, std::string> resolveToken(const Environment& env, const std::optional<Workspace>& ws,
+                                                   const std::string& apiUrl, bool noToken) {
+    if (noToken) return TokenInfo{};
+    auto source = tokenSourceFor(ws);
+    if (!source) return std::unexpected(source.error());
+    TokenInfo t = findToken(env);
+    if (!t.token.empty() || *source == TokenSource::Env) return t;
+    return tokenFromGh(env, apiUrl);
 }
 
 // e.g. "windows x64, 64-bit"
@@ -374,6 +462,7 @@ std::string apiUrlFor(const std::optional<Workspace>& ws, const GitHubOptions& o
 struct Fetched {
     RepoList list;
     TokenInfo token;
+    bool noToken = false;             // --no-token was given
     bool affiliationIgnored = false;  // --affiliation given for an account that is not yours
 };
 
@@ -399,17 +488,25 @@ std::expected<Fetched, std::string> fetchFromGitHub(const Environment& env, cons
         }
     }
     Fetched f;
-    f.token = o.noToken ? TokenInfo{} : findToken(env);
-    // Private repositories need a token. Stop here rather than quietly
-    // returning an empty or public-only list.
+    f.noToken = o.noToken;
+    const std::string api = apiUrlFor(ws, o);
+    // Private repositories need a token. Stop before asking gh or GitHub
+    // when --no-token turns it off.
+    if (visibility == VisibilityFilter::Private && o.noToken) {
+        return std::unexpected("--no-token does not go with visibility private: without a token, GitHub shows "
+                               "public repositories only. Choose another setting (gitz config visibility all)");
+    }
+    auto token = resolveToken(env, ws, api, o.noToken);
+    if (!token) return std::unexpected(token.error());
+    f.token = std::move(*token);
+    // Stop here rather than quietly returning an empty or public-only list.
     if (visibility == VisibilityFilter::Private && f.token.token.empty()) {
-        return std::unexpected(std::string(o.noToken ? "--no-token does not go with visibility private: "
-                                                     : "visibility private needs a GitHub token: ") +
-                               "without one, GitHub shows public repositories only. Set GITZ_GITHUB_TOKEN, "
-                               "GITHUB_TOKEN or GH_TOKEN, or choose another setting (gitz config visibility all)");
+        return std::unexpected("visibility private needs a GitHub token: without one, GitHub shows public "
+                               "repositories only. To get one, " + tokenHint(ws) +
+                               "; or choose another setting (gitz config visibility all)");
     }
     auto http = env.makeHttp();
-    GitHubClient github(*http, apiUrlFor(ws, o), f.token.token);
+    GitHubClient github(*http, api, f.token.token);
     auto list = github.listRepos(account, lo);
     if (!list) return std::unexpected(list.error());
     f.list = std::move(*list);
@@ -491,6 +588,34 @@ std::optional<std::string> savedListGap(const SavedListInfo& saved, VisibilityFi
     return std::nullopt;
 }
 
+// The overwrite guard. A saved list with private repositories must not be
+// replaced by a fetch that has none (no token, --no-token, or a token of
+// another account): clone, pull and check would then quietly leave the
+// private repositories out, and check would call their folders EXTRA.
+// Returns why the fetch has none, or nothing when saving loses nothing.
+// --force skips this check; visibility public never needs it.
+std::optional<std::string> privateLoss(const Workspace& ws, const Fetched& f) {
+    if (canSeePrivate(f.list)) return std::nullopt;
+    std::error_code ec;
+    const fs::path file = cacheFile(ws, f.list.login);
+    if (!fs::is_regular_file(file, ec) || !readSavedListInfo(file).includesPrivate) return std::nullopt;
+    if (f.noToken) return std::string("--no-token was given");
+    if (!f.list.authenticated) return std::string("no GitHub token was found, so GitHub showed public repositories only");
+    return "the token is not " + f.list.login + "'s, so GitHub showed only the public ones";
+}
+
+std::string privateLossMessage(const std::optional<Workspace>& ws, const Fetched& f, const std::string& reason) {
+    std::string fix;
+    if (f.noToken) fix = "run it without --no-token";
+    else if (!f.list.authenticated) fix = tokenHint(ws);
+    else fix = "use a token of " + f.list.login + "'s account";
+    return "the saved list " + pathToUtf8(cacheFile(*ws, f.list.login)) +
+           " has private repositories, but the list just fetched from GitHub has none (" + reason +
+           "). It was not saved: clone, pull and check would no longer see the private repositories.\n"
+           "  To include them: " + fix + ", then run this again.\n"
+           "  To replace the saved list anyway: run this again with --force.";
+}
+
 std::expected<CloneProtocol, UsageError> protocolFor(const std::optional<Workspace>& ws,
                                                      const std::optional<std::string>& option) {
     const std::string text = option ? *option : (ws ? ws->config.cloneProtocol : "ssh");
@@ -518,6 +643,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     const bool noForks = a.flag("--no-forks");
     const bool noArchived = a.flag("--no-archived");
     const bool save = a.flag("--save");
+    const bool force = a.flag("--force");
     auto gh = readGitHubOptions(a, true);
     if (!gh) return usage(err, gh.error().message);
     auto exportOpt = a.option("--export");
@@ -550,6 +676,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     if (save && !ws) {
         return fail(err, "--save needs a gitz workspace; run 'gitz init' first or use -C <workspace>");
     }
+    if (force && !save) return usage(err, "--force only goes with --save");
 
     auto fetched = fetchFromGitHub(env, ws, account, *gh, *visibility);
     if (!fetched) return fail(err, fetched.error());
@@ -573,6 +700,9 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     // Keep stdout clean for --json; report files on stderr in that case.
     std::ostream& note = asJson ? err : out;
     bool wroteNote = false;
+    if (save && !force && *visibility != VisibilityFilter::Public) {
+        if (const auto reason = privateLoss(*ws, *fetched)) return fail(err, privateLossMessage(ws, *fetched, *reason));
+    }
     if (save) {
         auto file = saveCache(*ws, list, shownCopy, *visibility);
         if (!file) return fail(err, file.error());
@@ -649,6 +779,7 @@ struct SyncCommon {
     std::optional<std::string> report;
     bool noReport = false;
     std::optional<std::string> visibility;  // --visibility
+    bool force = false;                     // --force: save a fetched list even if it drops private repositories
     GitHubOptions gh;
     std::vector<std::string> positionals;
 };
@@ -656,6 +787,7 @@ struct SyncCommon {
 std::expected<SyncCommon, UsageError> readSyncCommon(Args& a, bool withReport) {
     SyncCommon c;
     c.refresh = a.flag("--refresh");
+    c.force = a.flag("--force");
     c.noForks = a.flag("--no-forks");
     c.noArchived = a.flag("--no-archived");
     for (auto [name, target] : {std::pair{"--from", &c.from}, std::pair{"--dir", &c.dir},
@@ -733,7 +865,16 @@ std::expected<ListSource, int> loadSource(const SyncCommon& c, const Environment
             repos = fetched->list.repos;
             src.description = "GitHub " + fetched->list.login;
             src.kind = "fetched " + nowUtcIso8601();
-            if (ws) {
+            const auto loss = ws && !c.force ? privateLoss(*ws, *fetched) : std::nullopt;
+            if (loss && *visibility != VisibilityFilter::Public) {
+                return std::unexpected(fail(err, privateLossMessage(ws, *fetched, *loss)));
+            }
+            if (loss) {
+                // Public repositories are all this run needs; keep the saved list.
+                err << "gitz: note: the saved list " << pathToUtf8(cached) << " has private repositories and this "
+                    << "list from GitHub has none (" << *loss << "), so the saved list was kept; this run uses the "
+                    << "fetched list\n";
+            } else if (ws) {
                 // The whole list is saved; the filters apply when it is used.
                 auto file = saveCache(*ws, fetched->list, repos, VisibilityFilter::All);
                 if (!file) return std::unexpected(fail(err, file.error()));
@@ -868,10 +1009,10 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     auto pos = a.positionals(1);
     if (!pos) return usage(err, pos.error().message);
     common->positionals = *pos;
-    if (all && (common->from || !pos->empty() || common->refresh || common->noForks || common->noArchived ||
-                common->visibility)) {
+    if (all && (common->from || !pos->empty() || common->refresh || common->force || common->noForks ||
+                common->noArchived || common->visibility)) {
         return usage(err, "--all pulls every repository found in the folder; it takes no account, --from, "
-                          "--refresh or filters");
+                          "--refresh, --force or filters");
     }
 
     auto found = locateWorkspace(env, cwd, dashC);
@@ -1052,13 +1193,14 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
         const char* name;
         std::string* value;
     };
-    const std::array<Key, 7> keys{{{"name", &c.name},
+    const std::array<Key, 8> keys{{{"name", &c.name},
                                    {"owner", &c.defaultOwner},
                                    {"repos-dir", &c.reposDir},
                                    {"api-url", &c.githubApiUrl},
                                    {"affiliation", &c.affiliation},
                                    {"protocol", &c.cloneProtocol},
-                                   {"visibility", &c.visibility}}};
+                                   {"visibility", &c.visibility},
+                                   {"token-source", &c.tokenSource}}};
     if (pos->empty()) {
         out << "Workspace: " << pathToUtf8(ws.root) << "\n";
         for (const auto& k : keys) out << std::format("  {:<12} {}\n", k.name, k.value->empty() ? "(not set)" : *k.value);
@@ -1081,7 +1223,7 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
     auto it = std::ranges::find_if(keys, [&](const Key& k) { return key == k.name; });
     if (it == keys.end()) {
         return usage(err, "unknown setting '" + key +
-                              "' (name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility)");
+                              "' (name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility, token-source)");
     }
     if (pos->size() == 1) {
         out << *it->value << "\n";
@@ -1108,6 +1250,11 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
         auto v = parseVisibility(value);
         if (!v) return usage(err, "visibility must be all, public or private");
         value = visibilityName(*v);
+    }
+    if (key == "token-source") {
+        auto t = parseTokenSource(value);
+        if (!t) return usage(err, "token-source must be env or gh");
+        value = tokenSourceName(*t);
     }
     if ((key == "name" || key == "repos-dir") && value.empty()) return usage(err, key + " cannot be empty");
     *it->value = value;
@@ -1186,10 +1333,19 @@ int cmdDeployKey(std::span<const std::string> rest, const Environment& env, cons
     const std::string keyTitle = title.value_or("gitz@" + (env.hostname.empty() ? std::string("computer") : env.hostname));
     const bool readOnly = !write;
 
-    const TokenInfo token = findToken(env);
+    // A dry run does not ask gh; the real run does (token-source gh).
+    TokenInfo token = findToken(env);
+    const auto source = tokenSourceFor(ws);
+    if (!source) return fail(err, source.error());
+    const bool tokenFromGhLater = token.token.empty() && *source == TokenSource::Gh;
+    if (tokenFromGhLater && !dryRun) {
+        auto t = tokenFromGh(env, api);
+        if (!t) return fail(err, t.error());
+        token = std::move(*t);
+    }
     if (token.token.empty() && !dryRun) {
         return fail(err, "adding a deploy key needs a GitHub token with admin rights on " + owner + "/" + repo +
-                             " (set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN)");
+                             " (" + tokenHint(ws) + ")");
     }
 
     fs::path pubFile = keyFile;
@@ -1205,7 +1361,8 @@ int cmdDeployKey(std::span<const std::string> rest, const Environment& env, cons
     }
     if (dryRun) {
         out << "\nDry run: nothing was created or sent.\n";
-        if (token.token.empty()) out << "Note: no GitHub token is set; the real run needs one.\n";
+        if (tokenFromGhLater) out << "Note: the real run takes the token from the GitHub CLI (gh auth token).\n";
+        else if (token.token.empty()) out << "Note: no GitHub token is set; the real run needs one.\n";
         return kExitOk;
     }
 

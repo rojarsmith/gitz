@@ -74,11 +74,12 @@ public:
         int out[2] = {-1, -1};
         int status[2] = {-1, -1};  // reports a failed exec back to the parent
         int nullIn = -1;
+        int nullErr = -1;
         pid_t pid = -1;
         {
             std::lock_guard lock(forkMutex());
             auto closeAll = [&] {
-                for (int fd : {out[0], out[1], status[0], status[1], nullIn}) {
+                for (int fd : {out[0], out[1], status[0], status[1], nullIn, nullErr}) {
                     if (fd >= 0) close(fd);
                 }
             };
@@ -101,6 +102,15 @@ public:
                 }
             }
 
+            if (options.discardStderr) {
+                nullErr = open("/dev/null", O_WRONLY);
+                if (nullErr < 0 || !closeOnExec(nullErr)) {
+                    const int e = errno;
+                    closeAll();
+                    return std::unexpected(std::string("cannot open /dev/null: ") + std::strerror(e));
+                }
+            }
+
             pid = fork();
             if (pid < 0) {
                 const int e = errno;
@@ -111,7 +121,7 @@ public:
                 // dup2 clears close-on-exec on the new descriptors 0, 1 and 2.
                 if (nullIn >= 0) dup2(nullIn, STDIN_FILENO);
                 dup2(out[1], STDOUT_FILENO);
-                dup2(out[1], STDERR_FILENO);
+                dup2(nullErr >= 0 ? nullErr : out[1], STDERR_FILENO);
                 int err = 0;
                 if (!dir.empty() && chdir(dir.c_str()) != 0) {
                     err = errno;
@@ -126,6 +136,7 @@ public:
             close(out[1]);
             close(status[1]);
             if (nullIn >= 0) close(nullIn);
+            if (nullErr >= 0) close(nullErr);
         }
 
         ProcessResult result;

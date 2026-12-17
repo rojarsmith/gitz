@@ -214,11 +214,12 @@ GitHub API requests left this hour: 57
 | `--no-archived` | 不列出已封存的 |
 | `--visibility all\|public\|private` | 只列 public 或只列 private repo（見 3.3.1）。預設：工作區的 `visibility` 設定，沒有就 `all` |
 | `--save` | 同時存到工作區的 `.gitz\cache\<帳號>.json`；clone、pull、check 會用它 |
+| `--force` | 搭配 `--save`：已存清單含 private、這次卻沒有時，照樣覆寫（見 3.4.1） |
 | `--export 檔案` | 另外寫成每行 `public\|private URL` 的檔案 |
 | `--protocol ssh\|https` | `--export` 寫哪一種 URL（預設：工作區的 `protocol` 設定，沒有就 ssh） |
 | `--affiliation 清單` | 只對自己的帳號有效（需要 token）：`owner`、`collaborator`、`organization_member`，用逗號分隔。預設：工作區的 `affiliation` 設定，沒有就 `owner` |
 | `--per-page N` | 每次 API 請求拿幾個 repo，1 到 100（預設 100） |
-| `--no-token` | 就算有設 token 也用匿名方式呼叫 |
+| `--no-token` | 就算有設 token 也用匿名方式呼叫（也不問 `gh`） |
 | `--api-url URL` | 改用其他 GitHub API，例如 GitHub Enterprise |
 
 用 `--json` 時，像「affiliation 被忽略」這類提示會印到 stderr，stdout 保持是合法的 JSON。
@@ -232,9 +233,10 @@ gitz config affiliation owner,collaborator
 gitz config owner my-org
 gitz config pull-jobs 8          # gitz pull 同時更新 8 個 repo
 gitz config visibility private   # 只處理 private repo
+gitz config token-source gh      # 沒設環境變數時，向 GitHub CLI 拿 token
 ```
 
-設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`、`pull-jobs`（1 到 12，預設 1，見 3.6）、`visibility`（`all`、`public` 或 `private`，預設 `all`，見 3.3.1）。Token 不是設定：只從環境變數讀，不從任何檔案讀（見 3.10）。
+設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`、`pull-jobs`（1 到 12，預設 1，見 3.6）、`visibility`（`all`、`public` 或 `private`，預設 `all`，見 3.3.1）、`token-source`（`env` 或 `gh`，預設 `env`，見 3.10）。Token 本身不是設定：`token-source` 只決定 gitz 從哪裡拿 token，token 不會寫進任何檔案（見 3.10）。
 
 #### 3.3.1 只抓 public 或只抓 private repo
 
@@ -274,6 +276,22 @@ gitz config visibility all          # 改回全部
 repo 放在工作區的 repos 資料夾，或 `--dir 資料夾` 指定的位置。不在工作區裡時一定要給 `--dir`。每個 repo 的資料夾名稱就是 repo 名稱（`repos\<名稱>`）。不能安全當資料夾名的名稱，以及同名的第二個 repo，會略過並標成 SKIPPED。
 
 `--no-forks`、`--no-archived`、`--visibility`（或 `visibility` 設定，見 3.3.1）跟 `gitz list` 一樣可以過濾清單。
+
+#### 3.4.1 含 private 的已存清單不會被沒有 private 的清單蓋掉
+
+沒有 token（或加了 `--no-token`，或 token 是別的帳號的）時抓到的只有 public repo。如果 gitz 把它存進去蓋掉含 private 的清單，`pull` 就不再更新那些 private repo，`check` 也會把它們的資料夾標成 EXTRA，而且不會說原因。所以當已存清單含 private（檔案裡 `"includes_private": true`），新清單卻沒有時，gitz 不存，直接停下：
+
+```text
+gitz: error: the saved list D:\work\.gitz\cache\rojarsmith.json has private repositories, but the list just fetched from GitHub has none (no GitHub token was found, so GitHub showed public repositories only). It was not saved: clone, pull and check would no longer see the private repositories.
+  To include them: set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, or let gitz take the token from the GitHub CLI: gitz config token-source gh, then run this again.
+  To replace the saved list anyway: run this again with --force.
+```
+
+- 適用於 `gitz list --save`、`clone`／`pull`／`check` 的 `--refresh`，以及已存清單不含 `visibility` 設定要的 repo 時 gitz 自動重抓的情況。
+- `--force`（`list --save`、`clone`、`pull`、`check` 都可以加）照樣覆寫。
+- `public` 是刻意的選擇，所以不會擋：`gitz list --save --visibility public` 會存只有 public 的清單；`visibility` 為 `public` 的 `clone`、`pull`、`check` 這次用新抓的清單，但保留已存的那份。
+- gitz 1.1.0 存的清單（沒有 `"visibility"` 欄位）視為 `all`，看 `"includes_private"` 決定要不要保護。
+- 直接用已存清單、不重抓的指令（例如 `gitz pull --ff-only`）完全不需要 token。
 
 ### 3.5 全部 clone
 
@@ -398,6 +416,25 @@ gitz 依序讀 `GITZ_GITHUB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN` 三個環境變
 $env:GITHUB_TOKEN = "<你的 token>"
 gitz list rojarsmith
 ```
+
+#### 從 GitHub CLI 拿 token：`token-source`
+
+如果你已經用 GitHub CLI 登入（`gh auth login`），gitz 可以直接向它拿 token，不用每個視窗先跑 `$env:GH_TOKEN = gh auth token`。每個工作區設定一次：
+
+```powershell
+gitz config token-source gh
+gitz list --save        # 標題會顯示 "token from gh, your own account, includes private"
+```
+
+| `token-source` | token 從哪裡來 |
+| --- | --- |
+| `env`（預設） | 只看那三個環境變數，跟有這個設定之前一樣 |
+| `gh` | 先看三個環境變數；都沒設時，gitz 執行 `gh auth token --hostname <主機>`，主機取自工作區的 `api-url`（`github.com`，或你的 GitHub Enterprise 主機） |
+
+- 環境變數仍然優先於 `gh`；`--no-token` 仍然代表不用 token（不會問 `gh`）。
+- gitz 只在要呼叫 GitHub 時才問 `gh`。用已存清單的指令（例如 `gitz pull --ff-only`）不會執行 `gh`，`deploy-key --dry-run` 也不會。
+- `gh` 沒安裝或沒登入那個主機時，gitz 會報錯停下，並告訴你怎麼登入（`gh auth login --hostname github.com`）。絕不會默默改成匿名、只抓 public。
+- token 只放在記憶體：不會印出來、不會出現在錯誤訊息、不會寫進檔案。`gh` 自己的訊息也不會顯示。
 
 Token 在 GitHub 的 Settings → Developer settings → Personal access tokens 建立。Fine-grained token 只要給「Metadata: read」，要列私有 repo 就選要讓它看到的 repo。`gitz deploy-key` 另外需要該 repo 的「Administration: Read and write」。clone 和 pull 用的是 git 自己的認證（你的 SSH 金鑰或 credential helper），不是這個 token。
 

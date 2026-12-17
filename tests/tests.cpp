@@ -856,6 +856,18 @@ TEST(process_default_runner_windows) {
     }
 }
 
+TEST(process_default_runner_discard_stderr_windows) {
+    auto runner = makeDefaultProcessRunner();
+    RunOptions o;
+    o.discardStderr = true;
+    auto r = runner->run({"cmd", "/c", "echo", "out", "&", "echo", "err", "1>&2"}, fs::current_path(), o);
+    CHECK(r.has_value());
+    if (r) {
+        CHECK(contains(r->output, "out"));
+        CHECK(!contains(r->output, "err"));
+    }
+}
+
 TEST(process_default_runner_env_and_stdin_windows) {
     auto runner = makeDefaultProcessRunner();
     RunOptions o;
@@ -884,6 +896,16 @@ TEST(process_default_runner_posix) {
     r = runner->run({"echo", "a;b", "$HOME", "`x`"}, tmp.path);
     CHECK(r.has_value());
     if (r) CHECK_EQ(r->output, std::string("a;b $HOME `x`\n"));
+}
+
+TEST(process_default_runner_discard_stderr_posix) {
+    auto runner = makeDefaultProcessRunner();
+    TempDir tmp;
+    RunOptions o;
+    o.discardStderr = true;
+    auto r = runner->run({"sh", "-c", "echo out; echo err >&2; echo more"}, tmp.path, o);
+    CHECK(r.has_value());
+    if (r) CHECK_EQ(r->output, std::string("out\nmore\n"));
 }
 
 TEST(process_default_runner_env_and_stdin_posix) {
@@ -1987,8 +2009,11 @@ TEST(cli_sync_visibility_and_saved_list) {
     CHECK_EQ(saved["visibility"].get<std::string>(), std::string("all"));
 
     // A list fetched without a token has no private repositories; private then
-    // needs a fresh fetch, which needs a token.
+    // needs a fresh fetch, which needs a token. (--force: without it, the
+    // fetch would not replace the saved list that has private repositories.)
     r = runCli({"pull", "--refresh", "--no-report"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    r = runCli({"pull", "--refresh", "--force", "--no-report"}, s.ws, &s.http, {}, &runner);
     CHECK_EQ(r.code, kExitOk);
     saved = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
     CHECK_EQ(saved["includes_private"].get<bool>(), false);
@@ -2000,12 +2025,264 @@ TEST(cli_sync_visibility_and_saved_list) {
     CHECK_EQ(r.code, kExitOk);
     CHECK(contains(r.out, "secret"));
 
-    // pull --all does not use a list, so no visibility.
+    // pull --all does not use a list, so no visibility (and nothing to --force).
     CHECK_EQ(runCli({"pull", "--all", "--visibility", "public"}, s.ws, &s.http, {}, &runner).code, kExitUsage);
+    CHECK_EQ(runCli({"pull", "--all", "--force"}, s.ws, &s.http, {}, &runner).code, kExitUsage);
     runCli({"config", "visibility", "private"}, s.ws, &s.http);
     r = runCli({"pull", "--all", "--no-report"}, s.ws, &s.http, {}, &runner);
     CHECK_EQ(r.code, kExitOk);
     CHECK(contains(r.err, "does not apply"));
+}
+
+// A FakeRunner that answers "gh auth token" like the GitHub CLI.
+FakeRunner ghRunner(int exitCode, std::string output) {
+    FakeRunner runner;
+    runner.handler = [exitCode, output](const std::vector<std::string>& argv,
+                                        const fs::path&) -> std::expected<ProcessResult, std::string> {
+        if (!argv.empty() && argv[0] == "gh") return ProcessResult{exitCode, output};
+        return ProcessResult{0, ""};
+    };
+    return runner;
+}
+
+std::size_t ghCalls(const FakeRunner& runner) {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(runner.calls, [](const FakeRunner::Call& c) { return c.argv.at(0) == "gh"; }));
+}
+
+bool sentBearer(const FakeHttp& http, const std::string& token) {
+    for (const auto& headers : http.requestedHeaders) {
+        for (const auto& h : headers) {
+            if (h.name == "Authorization" && h.value == "Bearer " + token) return true;
+        }
+    }
+    return false;
+}
+
+TEST(cli_config_token_source) {
+    SelfWorkspace s;
+    auto r = runCli({"config"}, s.ws, &s.http);
+    CHECK(contains(r.out, "token-source env"));
+    CHECK_EQ(runCli({"config", "token-source"}, s.ws, &s.http).out, std::string("env\n"));
+    r = runCli({"config", "token-source", "GH"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(r.out, std::string("token-source = gh\n"));
+    const auto cfg = nlohmann::json::parse(readFile(s.ws / ".gitz" / "config.json"));
+    CHECK_EQ(cfg["github"]["token_source"].get<std::string>(), std::string("gh"));
+    r = runCli({"config", "token-source", "file"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "env or gh"));
+    CHECK_EQ(runCli({"config", "token-source"}, s.ws, &s.http).out, std::string("gh\n"));
+
+    // A hand-edited wrong value stops list with a clear message.
+    auto edited = cfg;
+    edited["github"]["token_source"] = "keychain";
+    std::ofstream(s.ws / ".gitz" / "config.json") << edited.dump(2);
+    r = runCli({"list"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "gitz config token-source env"));
+
+    // Configs written before the setting existed read as env.
+    edited["github"].erase("token_source");
+    std::ofstream(s.ws / ".gitz" / "config.json") << edited.dump(2);
+    CHECK_EQ(runCli({"config", "token-source"}, s.ws, &s.http).out, std::string("env\n"));
+}
+
+TEST(cli_token_source_gh) {
+    SelfWorkspace s;
+    runCli({"config", "token-source", "gh"}, s.ws, &s.http);
+    auto runner = ghRunner(0, "gho_fromgh123\r\n");
+
+    // No variable set: gitz asks gh, for the workspace's host, without a keyboard.
+    auto r = runCli({"list"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "token from gh, your own account, includes private"));
+    CHECK(contains(r.out, "secret"));
+    CHECK(sentBearer(s.http, "gho_fromgh123"));
+    CHECK(!contains(r.out + r.err, "gho_fromgh123"));  // the token is never printed
+    CHECK_EQ(ghCalls(runner), std::size_t{1});
+    if (!runner.calls.empty()) {
+        const auto& call = runner.calls.front();
+        CHECK(call.argv == std::vector<std::string>({"gh", "auth", "token", "--hostname", "github.com"}));
+        CHECK(call.options.noStdin);
+        CHECK(call.options.discardStderr);
+    }
+
+    // A variable still wins, and --no-token turns tokens off: gh is not asked.
+    r = runCli({"list"}, s.ws, &s.http, s.token, &runner);
+    CHECK(contains(r.out, "token from GITHUB_TOKEN"));
+    r = runCli({"list", "--no-token"}, s.ws, &s.http, {}, &runner);
+    CHECK(contains(r.out, "no token, public repositories only"));
+    CHECK_EQ(ghCalls(runner), std::size_t{1});
+
+    // Saving and then pulling from the saved list: no GitHub call, so no gh call.
+    r = runCli({"list", "--save"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"))["includes_private"].get<bool>(),
+             true);
+    const auto before = ghCalls(runner);
+    r = runCli({"pull", "--ff-only", "--no-report"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(ghCalls(runner), before);
+    // ... and --refresh asks gh again, so private repositories stay in the list.
+    r = runCli({"clone", "--dry-run", "--refresh"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "secret"));
+    CHECK_EQ(ghCalls(runner), before + 1);
+
+    // GitHub Enterprise: gh is asked for that host.
+    runCli({"config", "api-url", "https://ghe.example.com/api/v3"}, s.ws, &s.http);
+    FakeHttp ghe;
+    runCli({"list"}, s.ws, &ghe, {}, &runner);
+    CHECK(runner.calls.back().argv == std::vector<std::string>({"gh", "auth", "token", "--hostname", "ghe.example.com"}));
+}
+
+TEST(cli_token_source_gh_failures) {
+    SelfWorkspace s;
+    runCli({"config", "token-source", "gh"}, s.ws, &s.http);
+
+    // Not signed in: stop, never fall back to an anonymous public-only list.
+    auto notSignedIn = ghRunner(1, "");
+    auto r = runCli({"list"}, s.ws, &s.http, {}, &notSignedIn);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "no token for github.com"));
+    CHECK(contains(r.err, "gh auth login --hostname github.com"));
+    CHECK(s.http.requestedUrls.empty());
+    r = runCli({"clone", "--dry-run"}, s.ws, &s.http, {}, &notSignedIn);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(!fs::exists(s.ws / ".gitz" / "cache" / "octo.json"));
+
+    // gh not installed.
+    FakeRunner missing;
+    missing.handler = [](const std::vector<std::string>& argv,
+                         const fs::path&) -> std::expected<ProcessResult, std::string> {
+        return std::unexpected("'" + argv[0] + "' was not found on PATH");
+    };
+    r = runCli({"list"}, s.ws, &s.http, {}, &missing);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "cannot run the GitHub CLI"));
+    CHECK(contains(r.err, "https://cli.github.com"));
+    CHECK(s.http.requestedUrls.empty());
+
+    // Output that is not one token (two words, or nothing) is refused, and not shown.
+    auto odd = ghRunner(0, "some message here\n");
+    r = runCli({"list"}, s.ws, &s.http, {}, &odd);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "did not print a token"));
+    CHECK(!contains(r.err, "some message"));
+    auto empty = ghRunner(0, "\n");
+    CHECK_EQ(runCli({"list"}, s.ws, &s.http, {}, &empty).code, kExitError);
+
+    // visibility private with token-source env: the hint names token-source gh.
+    runCli({"config", "token-source", "env"}, s.ws, &s.http);
+    r = runCli({"list", "--visibility", "private"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "gitz config token-source gh"));
+}
+
+TEST(cli_deploy_key_token_source_gh) {
+    SelfWorkspace s;
+    runCli({"config", "token-source", "gh"}, s.ws, &s.http);
+    auto runner = ghRunner(1, "");
+    // A dry run does not ask gh; it says the real run will.
+    auto r = runCli({"deploy-key", "tool", "--dry-run", "--key", "k", "--no-ssh-config"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "takes the token from the GitHub CLI"));
+    CHECK_EQ(ghCalls(runner), std::size_t{0});
+    // The real run asks gh, and stops when gh has no token.
+    r = runCli({"deploy-key", "tool", "--key", "k", "--no-ssh-config"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "gh auth login"));
+    CHECK_EQ(ghCalls(runner), std::size_t{1});
+}
+
+TEST(cli_saved_list_guard) {
+    SelfWorkspace s;
+    FakeRunner runner;
+    const fs::path cache = s.ws / ".gitz" / "cache" / "octo.json";
+    auto savedRepos = [&] { return nlohmann::json::parse(readFile(cache))["repos"].size(); };
+    auto r = runCli({"list", "--save"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(savedRepos(), std::size_t{2});
+    const std::string original = readFile(cache);
+
+    // No token: list --save stops, explains, and leaves the saved list as it was.
+    r = runCli({"list", "--save"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "has private repositories, but the list just fetched from GitHub has none"));
+    CHECK(contains(r.err, "no GitHub token was found"));
+    CHECK(contains(r.err, "gitz config token-source gh"));
+    CHECK(contains(r.err, "--force"));
+    CHECK_EQ(readFile(cache), original);
+    CHECK(!contains(r.out, "Saved"));
+
+    // The same for --refresh on clone, pull and check, and for --no-token.
+    for (const std::string cmd : {"clone", "pull", "check"}) {
+        const std::string extra = cmd == "clone" ? "--dry-run" : "--no-report";
+        r = runCli({cmd, "--refresh", extra}, s.ws, &s.http, {}, &runner);
+        CHECK_EQ(r.code, kExitError);
+        CHECK(contains(r.err, "It was not saved"));
+        CHECK_EQ(readFile(cache), original);
+    }
+    r = runCli({"check", "--refresh", "--no-token", "--no-report"}, s.ws, &s.http, s.token, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "--no-token was given"));
+    CHECK(contains(r.err, "run it without --no-token"));
+
+    // A token of another account sees only public repositories: also stopped.
+    FakeHttp other;
+    other.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+    other.routes[kApi + "/user"] = ok(userJson("someone-else"));
+    other.routes[kApi + "/users/octo/repos?type=owner&sort=full_name&per_page=100"] = ok(array({repoJson("octo", "open")}));
+    r = runCli({"list", "--save"}, s.ws, &other, s.token);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "the token is not octo's"));
+    CHECK_EQ(readFile(cache), original);
+
+    // visibility public wants public repositories only: the run goes on with the
+    // fetched list and keeps the saved one; list --save public is a choice.
+    r = runCli({"clone", "--dry-run", "--refresh", "--visibility", "public"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.err, "the saved list was kept"));
+    CHECK(contains(r.out, "[WOULD_CLONE] open"));
+    CHECK_EQ(readFile(cache), original);
+
+    // With a token nothing is lost, so nothing stops.
+    r = runCli({"pull", "--refresh", "--no-report"}, s.ws, &s.http, s.token, &runner);
+    CHECK_EQ(r.code, kExitOk);
+
+    // --force replaces it anyway.
+    r = runCli({"list", "--save", "--force"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(savedRepos(), std::size_t{1});
+    CHECK_EQ(nlohmann::json::parse(readFile(cache))["includes_private"].get<bool>(), false);
+    CHECK_EQ(runCli({"list", "--force"}, s.ws, &s.http).code, kExitUsage);  // only with --save
+    // A list without private repositories has nothing to lose.
+    r = runCli({"list", "--save"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+
+    // A list saved by gitz 1.1.0 (no "visibility" field) counts as all, and its
+    // includes_private is what the guard reads.
+    auto old = nlohmann::json::parse(original);
+    old.erase("visibility");
+    std::ofstream(cache, std::ios::binary | std::ios::trunc) << old.dump(2);
+    const std::string oldText = readFile(cache);
+    r = runCli({"clone", "--dry-run"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);  // uses the saved list, no fetch
+    CHECK(contains(r.out, "saved list"));
+    r = runCli({"list", "--save"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK_EQ(readFile(cache), oldText);
+    // list --save public, chosen on purpose, replaces it without a stop.
+    r = runCli({"list", "--save", "--visibility", "public"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(nlohmann::json::parse(readFile(cache))["visibility"].get<std::string>(), std::string("public"));
+
+    // No saved list: nothing to protect.
+    fs::remove(cache);
+    r = runCli({"clone", "--dry-run"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(fs::exists(cache));
 }
 
 TEST(cli_visibility_with_list_file) {

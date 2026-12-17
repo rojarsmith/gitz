@@ -214,11 +214,12 @@ Options:
 | `--no-archived` | Hide archived repositories |
 | `--visibility all\|public\|private` | Only public or only private repositories (section 3.3.1). Default: the workspace's `visibility`, or `all` |
 | `--save` | Also save the list to the workspace as `.gitz\cache\<account>.json`; clone, pull and check use it |
+| `--force` | With `--save`: replace a saved list that has private repositories even though this one has none (section 3.4.1) |
 | `--export FILE` | Also write the list as `public\|private URL` lines |
 | `--protocol ssh\|https` | Which URL `--export` writes (default: the workspace's `protocol`, or ssh) |
 | `--affiliation LIST` | Your own account only (needs a token): `owner`, `collaborator`, `organization_member`, comma-separated. Default: the workspace's `affiliation`, or `owner` |
 | `--per-page N` | Repositories per API request, 1 to 100 (default 100) |
-| `--no-token` | Call the API anonymously even when a token is set |
+| `--no-token` | Call the API anonymously even when a token is set (and do not ask `gh`) |
 | `--api-url URL` | Another GitHub API, for example GitHub Enterprise |
 
 With `--json`, notes such as "affiliation was ignored" go to stderr, so stdout stays valid JSON.
@@ -232,9 +233,10 @@ gitz config affiliation owner,collaborator
 gitz config owner my-org
 gitz config pull-jobs 8          # gitz pull updates 8 repositories at the same time
 gitz config visibility private   # work with private repositories only
+gitz config token-source gh      # take the token from the GitHub CLI when no variable is set
 ```
 
-Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-jobs` (1 to 12, default 1; see section 3.6), `visibility` (`all`, `public` or `private`, default `all`; see section 3.3.1). The token is not a setting: it is only read from the environment, never from a file (section 3.10).
+Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-jobs` (1 to 12, default 1; see section 3.6), `visibility` (`all`, `public` or `private`, default `all`; see section 3.3.1), `token-source` (`env` or `gh`, default `env`; see section 3.10). The token itself is not a setting: `token-source` only says where gitz gets it, and the token is never written to a file (section 3.10).
 
 #### 3.3.1 Only public or only private repositories
 
@@ -274,6 +276,22 @@ gitz config visibility all          # back to everything
 The repositories go into the workspace's repos folder, or into `--dir DIR`. Outside a workspace, `--dir` is required. Each repository's folder is its name (`repos\<name>`). Names that are not safe as folder names, and a second repository with the same name, are skipped and reported as SKIPPED.
 
 `--no-forks`, `--no-archived` and `--visibility` (or the `visibility` setting, section 3.3.1) filter the list the same way as for `gitz list`.
+
+#### 3.4.1 A saved list with private repositories is not replaced by one without them
+
+A fetch without a token (or with `--no-token`, or with a token of another account) gets public repositories only. If gitz saved that over a list that has private repositories, `pull` would stop updating them and `check` would call their folders EXTRA, without saying why. So when the saved list has private repositories (`"includes_private": true` in the file) and the new list has none, gitz does not save it and stops:
+
+```text
+gitz: error: the saved list D:\work\.gitz\cache\rojarsmith.json has private repositories, but the list just fetched from GitHub has none (no GitHub token was found, so GitHub showed public repositories only). It was not saved: clone, pull and check would no longer see the private repositories.
+  To include them: set GITZ_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, or let gitz take the token from the GitHub CLI: gitz config token-source gh, then run this again.
+  To replace the saved list anyway: run this again with --force.
+```
+
+- This covers `gitz list --save`, `--refresh` on `clone`, `pull` and `check`, and the fetch gitz does when a saved list does not hold what the `visibility` setting asks for.
+- `--force` (on `list --save`, `clone`, `pull` and `check`) replaces the saved list anyway.
+- `public` is a choice, so it is never stopped: `gitz list --save --visibility public` saves a public-only list, and `clone`, `pull` or `check` with `visibility` `public` use the fetched list for that run but keep the saved one.
+- Lists saved by gitz 1.1.0 (no `"visibility"` field) count as `all`; their `"includes_private"` says whether they are protected.
+- A command that uses the saved list without fetching (for example `gitz pull --ff-only`) needs no token at all.
 
 ### 3.5 Clone everything
 
@@ -398,6 +416,25 @@ gitz reads `GITZ_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`, in that order, an
 $env:GITHUB_TOKEN = "<your token>"
 gitz list rojarsmith
 ```
+
+#### Taking the token from the GitHub CLI: `token-source`
+
+If you are signed in with the GitHub CLI (`gh auth login`), gitz can ask it for the token, so no window needs `$env:GH_TOKEN = gh auth token` first. Turn it on once per workspace:
+
+```powershell
+gitz config token-source gh
+gitz list --save        # header: "token from gh, your own account, includes private"
+```
+
+| `token-source` | Where the token comes from |
+| --- | --- |
+| `env` (default) | Only the three environment variables, as before this setting existed |
+| `gh` | The three environment variables first; when none is set, gitz runs `gh auth token --hostname <host>`, with the host of the workspace's `api-url` (`github.com`, or your GitHub Enterprise host) |
+
+- An environment variable still wins over `gh`, and `--no-token` still means no token (gh is not asked).
+- gitz asks `gh` only when it calls GitHub. Commands that use the saved list (for example `gitz pull --ff-only`) do not run `gh`. `deploy-key --dry-run` does not run it either.
+- If `gh` is not installed or not signed in to that host, gitz stops with an error that says how to sign in (`gh auth login --hostname github.com`). It never falls back to an anonymous, public-only list.
+- gitz keeps the token in memory only: it is not printed, not shown in errors and not written to any file. `gh`'s own messages are not shown either.
 
 Create a token on GitHub under Settings → Developer settings → Personal access tokens. A fine-grained token needs only "Metadata: read"; to list private repositories, give it access to those repositories. `gitz deploy-key` also needs "Administration: Read and write" on the repository. Cloning and pulling use git's own credentials (your SSH key or credential helper), not this token.
 

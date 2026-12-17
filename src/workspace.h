@@ -36,6 +36,7 @@ struct WorkspaceConfig {
     std::string defaultOwner;             // GitHub account used when none is given
     std::string affiliation = "owner";    // list: which of your own repos (see ListOptions)
     std::string visibility = "all";       // list, clone, pull, check: "all", "public" or "private"
+    std::string tokenSource = "env";      // where the GitHub token comes from: "env" or "gh"
     std::string cloneProtocol = "ssh";    // clone: "ssh" or "https"
     int pullJobs = 1;                     // pull: repositories updated at the same time
                                           // (clamped to kMaxPullJobs when used)

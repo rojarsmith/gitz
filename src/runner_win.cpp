@@ -89,7 +89,7 @@ public:
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
-        OwnedHandle readEnd, writeEnd, nullIn;
+        OwnedHandle readEnd, writeEnd, nullIn, nullErr;
         if (!CreatePipe(&readEnd.h, &writeEnd.h, &sa, 0)) {
             return std::unexpected(std::format("CreatePipe failed (error {})", GetLastError()));
         }
@@ -99,6 +99,14 @@ public:
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
             if (nullIn.h == INVALID_HANDLE_VALUE) {
                 nullIn.h = nullptr;
+                return std::unexpected(std::format("cannot open NUL (error {})", GetLastError()));
+            }
+        }
+        if (options.discardStderr) {
+            nullErr.h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (nullErr.h == INVALID_HANDLE_VALUE) {
+                nullErr.h = nullptr;
                 return std::unexpected(std::format("cannot open NUL (error {})", GetLastError()));
             }
         }
@@ -118,7 +126,7 @@ public:
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = options.noStdin ? nullIn.h : GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = writeEnd.h;
-        si.hStdError = writeEnd.h;
+        si.hStdError = options.discardStderr ? nullErr.h : writeEnd.h;
         PROCESS_INFORMATION pi{};
         // lpApplicationName is null so the program is searched on PATH
         // (git.exe, ssh-keygen.exe).
@@ -137,6 +145,7 @@ public:
         }
         writeEnd.reset();  // so ReadFile sees end-of-file when the child exits
         nullIn.reset();
+        nullErr.reset();
         lock.unlock();
 
         ProcessResult result;
