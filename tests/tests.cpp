@@ -1808,6 +1808,227 @@ TEST(git_clone_pull_check_end_to_end) {
 #endif
 }
 
+// ------------------------------------------------------------- visibility --
+
+TEST(visibility_filter_parse_and_match) {
+    CHECK(parseVisibility("all") == VisibilityFilter::All);
+    CHECK(parseVisibility("Public") == VisibilityFilter::Public);
+    CHECK(parseVisibility("PRIVATE") == VisibilityFilter::Private);
+    CHECK(!parseVisibility("both").has_value());
+    CHECK(!parseVisibility("").has_value());
+    CHECK_EQ(std::string(visibilityName(VisibilityFilter::Private)), std::string("private"));
+
+    Repo pub, priv, internal, unknown;
+    pub.visibility = "public";
+    priv.visibility = "private";
+    priv.isPrivate = true;
+    internal.visibility = "internal";
+    internal.isPrivate = true;
+    CHECK(matchesVisibility(pub, VisibilityFilter::Public) == std::optional<bool>(true));
+    CHECK(matchesVisibility(pub, VisibilityFilter::Private) == std::optional<bool>(false));
+    CHECK(matchesVisibility(priv, VisibilityFilter::Private) == std::optional<bool>(true));
+    CHECK(matchesVisibility(priv, VisibilityFilter::Public) == std::optional<bool>(false));
+    CHECK(matchesVisibility(internal, VisibilityFilter::Private) == std::optional<bool>(true));
+    CHECK(matchesVisibility(internal, VisibilityFilter::Public) == std::optional<bool>(false));
+    CHECK(!matchesVisibility(unknown, VisibilityFilter::Private).has_value());
+    CHECK(matchesVisibility(unknown, VisibilityFilter::All) == std::optional<bool>(true));
+}
+
+// A workspace for your own account "octo": a token sees "secret" (private)
+// and "open" (public).
+struct SelfWorkspace {
+    TempDir tmp;
+    FakeHttp http;
+    fs::path ws;
+    std::map<std::string, std::string> token{{"GITHUB_TOKEN", "t"}};
+    SelfWorkspace() {
+        ws = tmp.path / "ws";
+        http.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+        http.routes[kApi + "/user"] = ok(userJson("octo"));
+        http.routes[kApi + "/user/repos?affiliation=owner&sort=full_name&per_page=100"] =
+            ok(array({repoJson("octo", "secret", true), repoJson("octo", "open")}));
+        http.routes[kApi + "/users/octo/repos?type=owner&sort=full_name&per_page=100"] =
+            ok(array({repoJson("octo", "open")}));
+        runCli({"init", "ws", "--owner", "octo"}, tmp.path, &http);
+    }
+};
+
+TEST(cli_config_visibility) {
+    SelfWorkspace s;
+    auto r = runCli({"config"}, s.ws, &s.http);
+    CHECK(contains(r.out, "visibility   all"));
+    CHECK_EQ(runCli({"config", "visibility"}, s.ws, &s.http).out, std::string("all\n"));
+    r = runCli({"config", "visibility", "PRIVATE"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK_EQ(r.out, std::string("visibility = private\n"));
+    const auto cfg = nlohmann::json::parse(readFile(s.ws / ".gitz" / "config.json"));
+    CHECK_EQ(cfg["github"]["visibility"].get<std::string>(), std::string("private"));
+    r = runCli({"config", "visibility", "both"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "all, public or private"));
+    CHECK_EQ(runCli({"config", "visibility"}, s.ws, &s.http).out, std::string("private\n"));
+
+    // A hand-edited config with a wrong value stops list with a clear message.
+    auto edited = cfg;
+    edited["github"]["visibility"] = "secret-only";
+    std::ofstream(s.ws / ".gitz" / "config.json") << edited.dump(2);
+    r = runCli({"list"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitUsage);
+    CHECK(contains(r.err, "gitz config visibility all"));
+}
+
+TEST(cli_list_visibility_filters_and_saves) {
+    SelfWorkspace s;
+    auto r = runCli({"list"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "secret") && contains(r.out, "open"));
+
+    r = runCli({"list", "--visibility", "private"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "secret"));
+    CHECK(!contains(r.out, "open "));
+    CHECK(contains(r.out, "showing private repositories only"));
+    CHECK(contains(r.out, "1 repositories: 0 public, 1 private"));
+    CHECK(contains(r.out, "(1 hidden by filters)"));
+
+    // The workspace setting, overridden by --visibility.
+    runCli({"config", "visibility", "public"}, s.ws, &s.http);
+    r = runCli({"list", "--json"}, s.ws, &s.http, s.token);
+    const auto j = nlohmann::json::parse(r.out, nullptr, false);
+    CHECK(j.is_array() && j.size() == 1 && j[0]["name"] == "open");
+    r = runCli({"list", "--visibility", "all"}, s.ws, &s.http, s.token);
+    CHECK(contains(r.out, "secret") && contains(r.out, "open"));
+    CHECK_EQ(runCli({"list", "--visibility", "everything"}, s.ws, &s.http, s.token).code, kExitUsage);
+
+    // --save keeps what was shown and says which visibility it holds.
+    r = runCli({"list", "--save"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitOk);
+    const auto saved = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
+    CHECK_EQ(saved["visibility"].get<std::string>(), std::string("public"));
+    CHECK_EQ(saved["includes_private"].get<bool>(), false);
+    CHECK_EQ(saved["repos"].size(), std::size_t{1});
+    r = runCli({"list", "--save", "--visibility", "private"}, s.ws, &s.http, s.token);
+    const auto saved2 = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
+    CHECK_EQ(saved2["visibility"].get<std::string>(), std::string("private"));
+    CHECK_EQ(saved2["includes_private"].get<bool>(), true);
+}
+
+TEST(cli_visibility_private_needs_private_access) {
+    SelfWorkspace s;
+    // No token: stop before calling GitHub instead of listing public repositories.
+    auto r = runCli({"list", "--visibility", "private"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "visibility private needs a GitHub token"));
+    CHECK(s.http.requestedUrls.empty());
+    r = runCli({"list", "--visibility", "private", "--no-token"}, s.ws, &s.http, s.token);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "--no-token does not go with visibility private"));
+    CHECK(s.http.requestedUrls.empty());
+
+    // Public only works without a token.
+    r = runCli({"list", "--visibility", "public"}, s.ws, &s.http);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "open"));
+
+    // Another user's account: GitHub never shows its private repositories.
+    FakeHttp other;
+    other.routes[kApi + "/users/octo"] = ok(userJson("octo"));
+    other.routes[kApi + "/user"] = ok(userJson("someone-else"));
+    other.routes[kApi + "/users/octo/repos?type=owner&sort=full_name&per_page=100"] = ok(array({repoJson("octo", "open")}));
+    r = runCli({"list", "--visibility", "private"}, s.ws, &other, s.token);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "another user's"));
+    // ... and clone does not save that list either.
+    r = runCli({"clone", "--dry-run", "--visibility", "private"}, s.ws, &other, s.token);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(!fs::exists(s.ws / ".gitz" / "cache" / "octo.json"));
+
+    // An organization with a token can have private repositories.
+    FakeHttp org;
+    org.routes[kApi + "/users/acme"] = ok(userJson("acme", "Organization"));
+    org.routes[kApi + "/orgs/acme/repos?type=all&sort=full_name&per_page=100"] =
+        ok(array({repoJson("acme", "tool", true), repoJson("acme", "site")}));
+    r = runCli({"list", "acme", "--visibility", "private"}, s.ws, &org, s.token);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "tool"));
+    CHECK(!contains(r.out, "site"));
+}
+
+TEST(cli_sync_visibility_and_saved_list) {
+    SelfWorkspace s;
+    FakeRunner runner;
+    // The first fetch saves the whole list; the filter applies when it is used.
+    auto r = runCli({"clone", "--dry-run", "--visibility", "private"}, s.ws, &s.http, s.token, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "[WOULD_CLONE] secret"));
+    CHECK(!contains(r.out, "open"));
+    CHECK(contains(r.out, "1 hidden by filters"));
+    auto saved = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
+    CHECK_EQ(saved["visibility"].get<std::string>(), std::string("all"));
+    CHECK_EQ(saved["repos"].size(), std::size_t{2});
+
+    // Switching the setting uses the saved list: no GitHub calls.
+    const auto before = s.http.requestedUrls.size();
+    runCli({"config", "visibility", "public"}, s.ws, &s.http);
+    r = runCli({"clone", "--dry-run"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(s.http.requestedUrls.size(), before);
+    CHECK(contains(r.out, "saved list"));
+    CHECK(contains(r.out, "[WOULD_CLONE] open"));
+    CHECK(!contains(r.out, "secret"));
+
+    // A list saved with public only does not hold the private ones: fetch again.
+    r = runCli({"list", "--save"}, s.ws, &s.http, s.token);
+    runCli({"config", "visibility", "all"}, s.ws, &s.http);
+    r = runCli({"check"}, s.ws, &s.http, s.token, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.err, "holds public repositories only; fetching it again for visibility all"));
+    CHECK(contains(r.out, "secret") && contains(r.out, "open"));
+    saved = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
+    CHECK_EQ(saved["visibility"].get<std::string>(), std::string("all"));
+
+    // A list fetched without a token has no private repositories; private then
+    // needs a fresh fetch, which needs a token.
+    r = runCli({"pull", "--refresh", "--no-report"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    saved = nlohmann::json::parse(readFile(s.ws / ".gitz" / "cache" / "octo.json"));
+    CHECK_EQ(saved["includes_private"].get<bool>(), false);
+    r = runCli({"pull", "--visibility", "private", "--no-report"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitError);
+    CHECK(contains(r.err, "has no private repositories"));
+    CHECK(contains(r.err, "needs a GitHub token"));
+    r = runCli({"pull", "--visibility", "private", "--no-report"}, s.ws, &s.http, s.token, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "secret"));
+
+    // pull --all does not use a list, so no visibility.
+    CHECK_EQ(runCli({"pull", "--all", "--visibility", "public"}, s.ws, &s.http, {}, &runner).code, kExitUsage);
+    runCli({"config", "visibility", "private"}, s.ws, &s.http);
+    r = runCli({"pull", "--all", "--no-report"}, s.ws, &s.http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.err, "does not apply"));
+}
+
+TEST(cli_visibility_with_list_file) {
+    TempDir tmp;
+    FakeHttp http;
+    FakeRunner runner;
+    std::ofstream(tmp.path / "list.txt") << "public  git@github.com:octo/open.git\n"
+                                            "private git@github.com:octo/secret.git\n"
+                                            "git@github.com:octo/plain.git\n";
+    auto r = runCli({"clone", "--from", "list.txt", "--dir", "out", "--dry-run", "--visibility", "private"}, tmp.path,
+                    &http, {}, &runner);
+    CHECK_EQ(r.code, kExitOk);
+    CHECK(contains(r.out, "secret") && contains(r.out, "plain"));
+    CHECK(!contains(r.out, "] open"));
+    CHECK(contains(r.err, "1 entries of the list are plain URLs"));
+    r = runCli({"clone", "--from", "list.txt", "--dir", "out", "--dry-run", "--visibility", "public"}, tmp.path, &http,
+               {}, &runner);
+    CHECK(contains(r.out, "] open") && !contains(r.out, "secret"));
+    r = runCli({"clone", "--from", "list.txt", "--dir", "out", "--dry-run"}, tmp.path, &http, {}, &runner);
+    CHECK(!contains(r.err, "plain URLs"));
+    CHECK(http.requestedUrls.empty());
+}
+
 // ------------------------------------------------------------------- main --
 
 int main(int argc, char** argv) {

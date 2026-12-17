@@ -212,6 +212,7 @@ GitHub API requests left this hour: 57
 | `--json` | 輸出 JSON 陣列（含 clone_url、ssh_url、預設分支等），方便接其他工具 |
 | `--no-forks` | 不列出 fork |
 | `--no-archived` | 不列出已封存的 |
+| `--visibility all\|public\|private` | 只列 public 或只列 private repo（見 3.3.1）。預設：工作區的 `visibility` 設定，沒有就 `all` |
 | `--save` | 同時存到工作區的 `.gitz\cache\<帳號>.json`；clone、pull、check 會用它 |
 | `--export 檔案` | 另外寫成每行 `public\|private URL` 的檔案 |
 | `--protocol ssh\|https` | `--export` 寫哪一種 URL（預設：工作區的 `protocol` 設定，沒有就 ssh） |
@@ -230,9 +231,34 @@ gitz config protocol https       # clone 改用 https URL，不用 ssh
 gitz config affiliation owner,collaborator
 gitz config owner my-org
 gitz config pull-jobs 8          # gitz pull 同時更新 8 個 repo
+gitz config visibility private   # 只處理 private repo
 ```
 
-設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`、`pull-jobs`（1 到 12，預設 1，見 3.6）。Token 不是設定：只從環境變數讀，不從任何檔案讀（見 3.10）。
+設定名稱：`name`、`owner`、`repos-dir`、`api-url`、`affiliation`、`protocol`、`pull-jobs`（1 到 12，預設 1，見 3.6）、`visibility`（`all`、`public` 或 `private`，預設 `all`，見 3.3.1）。Token 不是設定：只從環境變數讀，不從任何檔案讀（見 3.10）。
+
+#### 3.3.1 只抓 public 或只抓 private repo
+
+`visibility` 設定決定 gitz 處理這個帳號的哪些 repo。`list`、`clone`、`pull`、`check` 都照它走。
+
+| 值 | 處理哪些 repo |
+| --- | --- |
+| `all`（預設） | public 和 private，以 token 看得到的為準。沒有 token 時就只有 public，跟有這個設定之前一樣 |
+| `public` | 只有 public。不需要 token |
+| `private` | 只有 private。需要 token（見 3.10） |
+
+```powershell
+gitz config visibility private      # 這個工作區：只處理 private repo
+gitz list                           # 列出 private 的
+gitz clone --visibility public      # 只有這一次：public 的
+gitz config visibility all          # 改回全部
+```
+
+- `list`、`clone`、`pull`、`check` 加 `--visibility all|public|private` 只對這一次有效，優先於設定。
+- `private` 不會默默變成只抓 public：沒有 token，或列的是別人的帳號（GitHub 只給看別人的 public repo）時，gitz 會直接報錯停下。組織可以，只要 token 看得到它的 private repo。
+- GitHub Enterprise 的 `internal` repo 算 private。
+- `clone`、`pull`、`check` 從 GitHub 抓的清單會整份存起來，用的時候才套用設定，所以改設定不用加 `--refresh`。`gitz list --save` 只存它列出來的那些。存的清單不含設定要的 repo 時（例如當初用 `public` 存的，或沒有 token 時抓的而設定是 `private`），gitz 會重新抓並說明原因。
+- `--from` 檔案裡只有 URL 的行沒有標 public 或 private，不管設定為何都會保留，並印出警告。
+- 被設定排除、但資料夾裡有 clone 的 repo，`check` 會標成 EXTRA，跟 `--no-forks` 一樣。`pull --all` 不看這個設定，因為它會 pull 資料夾裡所有 repo。
 
 ### 3.4 clone、pull、check 的清單從哪裡來
 
@@ -247,7 +273,7 @@ gitz config pull-jobs 8          # gitz pull 同時更新 8 個 repo
 
 repo 放在工作區的 repos 資料夾，或 `--dir 資料夾` 指定的位置。不在工作區裡時一定要給 `--dir`。每個 repo 的資料夾名稱就是 repo 名稱（`repos\<名稱>`）。不能安全當資料夾名的名稱，以及同名的第二個 repo，會略過並標成 SKIPPED。
 
-`--no-forks`、`--no-archived` 跟 `gitz list` 一樣可以過濾清單。
+`--no-forks`、`--no-archived`、`--visibility`（或 `visibility` 設定，見 3.3.1）跟 `gitz list` 一樣可以過濾清單。
 
 ### 3.5 全部 clone
 
@@ -363,6 +389,7 @@ gitz deploy-key my-app --dry-run             # 只顯示會做什麼
 
 - 列自己的帳號時，**私有 repo 也會列出**。
 - 列組織時，會包含你有權限看的私有 repo。
+- `visibility` 設定這時才能用 `private`（見 3.3.1）。
 - 一小時上限變 5000 次。
 
 gitz 依序讀 `GITZ_GITHUB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN` 三個環境變數，用第一個有值的。Token 不會寫進任何檔案。

@@ -13,6 +13,7 @@
 #include <array>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <ostream>
 #include <span>
 #include <sstream>
@@ -32,12 +33,15 @@ Usage:
       --api-url URL                  GitHub API URL (default: https://api.github.com)
 
   gitz config [KEY [VALUE]]        Show or change a workspace setting
-      keys: name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs
+      keys: name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility
 
   gitz list [ACCOUNT] [options]    List every repository of a GitHub user or organization
       ACCOUNT                        Defaults to the workspace's owner
       --json                         Print JSON instead of a table
       --no-forks, --no-archived      Hide forked / archived repositories
+      --visibility all|public|private
+                                     Only public or only private repositories (default: workspace
+                                     setting visibility, or all); private needs a token
       --save                         Save the list into the workspace (.gitz/cache/ACCOUNT.json);
                                      clone, pull and check use it
       --export FILE                  Also write "public|private URL" lines
@@ -71,7 +75,7 @@ Usage:
       --report FILE                  Where pull and check write their report
                                      (default: .gitz/reports/pull.txt or check.txt in the workspace)
       --no-report                    Do not write a report file
-      --no-forks, --no-archived, --no-token, --api-url URL   As for list
+      --no-forks, --no-archived, --visibility V, --no-token, --api-url URL   As for list
 
   gitz local [options]             List the folders in the repos folder
       --long                         Also show whether each is a git repository, and its origin
@@ -373,8 +377,15 @@ struct Fetched {
     bool affiliationIgnored = false;  // --affiliation given for an account that is not yours
 };
 
+// True when GitHub may have returned private repositories: your own account
+// with a token, or an organization with a token.
+bool canSeePrivate(const RepoList& list) {
+    return list.isSelf || (list.authenticated && list.type == AccountType::Organization);
+}
+
 std::expected<Fetched, std::string> fetchFromGitHub(const Environment& env, const std::optional<Workspace>& ws,
-                                                    const std::string& account, const GitHubOptions& o) {
+                                                    const std::string& account, const GitHubOptions& o,
+                                                    VisibilityFilter visibility) {
     ListOptions lo;
     if (ws) lo.affiliation = ws->config.affiliation;
     if (o.affiliation) lo.affiliation = *o.affiliation;
@@ -389,11 +400,24 @@ std::expected<Fetched, std::string> fetchFromGitHub(const Environment& env, cons
     }
     Fetched f;
     f.token = o.noToken ? TokenInfo{} : findToken(env);
+    // Private repositories need a token. Stop here rather than quietly
+    // returning an empty or public-only list.
+    if (visibility == VisibilityFilter::Private && f.token.token.empty()) {
+        return std::unexpected(std::string(o.noToken ? "--no-token does not go with visibility private: "
+                                                     : "visibility private needs a GitHub token: ") +
+                               "without one, GitHub shows public repositories only. Set GITZ_GITHUB_TOKEN, "
+                               "GITHUB_TOKEN or GH_TOKEN, or choose another setting (gitz config visibility all)");
+    }
     auto http = env.makeHttp();
     GitHubClient github(*http, apiUrlFor(ws, o), f.token.token);
     auto list = github.listRepos(account, lo);
     if (!list) return std::unexpected(list.error());
     f.list = std::move(*list);
+    if (visibility == VisibilityFilter::Private && !canSeePrivate(f.list)) {
+        return std::unexpected("visibility private: GitHub shows only the public repositories of another user's "
+                               "account (" + f.list.login + "). Private repositories can be listed for your own "
+                               "account (the token's user) or for an organization.");
+    }
     f.affiliationIgnored = o.affiliation && !f.list.isSelf && normalizeAffiliation(*o.affiliation).value_or("") != "owner";
     return f;
 }
@@ -402,13 +426,17 @@ fs::path cacheFile(const Workspace& ws, const std::string& login) {
     return ws.cacheDir() / utf8ToPath(toLower(login) + ".json");
 }
 
+// `visibility` is the filter the saved repositories went through (all when
+// the whole fetched list is saved). includes_private says whether the list
+// can hold private repositories.
 std::expected<fs::path, std::string> saveCache(const Workspace& ws, const RepoList& list,
-                                               const std::vector<Repo>& repos) {
+                                               const std::vector<Repo>& repos, VisibilityFilter visibility) {
     nlohmann::json doc = {
         {"account", list.login},
         {"account_type", list.type == AccountType::Organization ? "Organization" : "User"},
         {"fetched_at", nowUtcIso8601()},
-        {"includes_private", list.isSelf || (list.authenticated && list.type == AccountType::Organization)},
+        {"visibility", visibilityName(visibility)},
+        {"includes_private", canSeePrivate(list) && visibility != VisibilityFilter::Public},
         {"repos", nlohmann::json::parse(reposToJson(repos))},
     };
     std::error_code ec;
@@ -418,11 +446,69 @@ std::expected<fs::path, std::string> saveCache(const Workspace& ws, const RepoLi
     return file;
 }
 
+// "public repositories only" etc., for headers and notes.
+std::string visibilityNote(VisibilityFilter v) {
+    if (v == VisibilityFilter::Public) return "public repositories only";
+    if (v == VisibilityFilter::Private) return "private repositories only";
+    return "public and private repositories";
+}
+
+struct SavedListInfo {
+    VisibilityFilter visibility = VisibilityFilter::All;  // lists saved by gitz 1.1 and earlier hold everything
+    bool includesPrivate = false;
+};
+
+SavedListInfo readSavedListInfo(const fs::path& file) {
+    SavedListInfo info;
+    std::ifstream in(file, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const auto j = nlohmann::json::parse(ss.str(), nullptr, /*allow_exceptions=*/false);
+    if (!j.is_object()) return info;
+    if (auto v = j.find("visibility"); v != j.end() && v->is_string()) {
+        info.visibility = parseVisibility(v->get<std::string>()).value_or(VisibilityFilter::All);
+    }
+    if (auto p = j.find("includes_private"); p != j.end() && p->is_boolean()) info.includesPrivate = p->get<bool>();
+    return info;
+}
+
+// Whether a saved list has every repository that `wanted` asks for. When it
+// does not (it was saved with another visibility, or without a token), gitz
+// fetches the list again instead of quietly working with part of it.
+std::optional<std::string> savedListGap(const SavedListInfo& saved, VisibilityFilter wanted) {
+    switch (wanted) {
+        case VisibilityFilter::All:
+            if (saved.visibility != VisibilityFilter::All) return std::string("holds ") + visibilityNote(saved.visibility);
+            break;
+        case VisibilityFilter::Public:
+            if (saved.visibility == VisibilityFilter::Private) return std::string("holds private repositories only");
+            break;
+        case VisibilityFilter::Private:
+            if (saved.visibility == VisibilityFilter::Public) return std::string("holds public repositories only");
+            if (!saved.includesPrivate) return std::string("has no private repositories (it was fetched without access to them)");
+            break;
+    }
+    return std::nullopt;
+}
+
 std::expected<CloneProtocol, UsageError> protocolFor(const std::optional<Workspace>& ws,
                                                      const std::optional<std::string>& option) {
     const std::string text = option ? *option : (ws ? ws->config.cloneProtocol : "ssh");
     if (auto p = parseProtocol(text)) return *p;
     return std::unexpected(UsageError{"protocol must be ssh or https (got '" + text + "')"});
+}
+
+// --visibility, else the workspace setting, else all.
+std::expected<VisibilityFilter, UsageError> visibilityFor(const std::optional<Workspace>& ws,
+                                                          const std::optional<std::string>& option) {
+    if (option) {
+        if (auto v = parseVisibility(*option)) return *v;
+        return std::unexpected(UsageError{"--visibility must be all, public or private (got '" + *option + "')"});
+    }
+    const std::string text = ws ? ws->config.visibility : "all";
+    if (auto v = parseVisibility(text)) return *v;
+    return std::unexpected(UsageError{"the workspace setting visibility must be all, public or private (got '" + text +
+                                      "'); fix it with: gitz config visibility all"});
 }
 
 int cmdList(std::span<const std::string> rest, const Environment& env, const fs::path& cwd,
@@ -438,6 +524,8 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     if (!exportOpt) return usage(err, exportOpt.error().message);
     auto protocolOpt = a.option("--protocol");
     if (!protocolOpt) return usage(err, protocolOpt.error().message);
+    auto visibilityOpt = a.option("--visibility");
+    if (!visibilityOpt) return usage(err, visibilityOpt.error().message);
     auto pos = a.positionals(1);
     if (!pos) return usage(err, pos.error().message);
     if (gh->affiliation) {
@@ -449,6 +537,8 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     const std::optional<Workspace>& ws = *found;
     auto protocol = protocolFor(ws, *protocolOpt);
     if (!protocol) return usage(err, protocol.error().message);
+    auto visibility = visibilityFor(ws, *visibilityOpt);
+    if (!visibility) return usage(err, visibility.error().message);
 
     std::string account = pos->empty() ? std::string{} : pos->front();
     if (account.empty() && ws) account = ws->config.defaultOwner;
@@ -461,7 +551,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
         return fail(err, "--save needs a gitz workspace; run 'gitz init' first or use -C <workspace>");
     }
 
-    auto fetched = fetchFromGitHub(env, ws, account, *gh);
+    auto fetched = fetchFromGitHub(env, ws, account, *gh, *visibility);
     if (!fetched) return fail(err, fetched.error());
     const RepoList& list = fetched->list;
     const TokenInfo& token = fetched->token;
@@ -475,6 +565,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     for (const Repo& r : list.repos) {
         if (noForks && r.fork) continue;
         if (noArchived && r.archived) continue;
+        if (!matchesVisibility(r, *visibility).value_or(true)) continue;
         shown.push_back(&r);
         shownCopy.push_back(r);
     }
@@ -483,7 +574,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
     std::ostream& note = asJson ? err : out;
     bool wroteNote = false;
     if (save) {
-        auto file = saveCache(*ws, list, shownCopy);
+        auto file = saveCache(*ws, list, shownCopy, *visibility);
         if (!file) return fail(err, file.error());
         note << "Saved " << shownCopy.size() << " repositories to " << pathToUtf8(*file) << "\n";
         wroteNote = true;
@@ -515,6 +606,7 @@ int cmdList(std::span<const std::string> rest, const Environment& env, const fs:
         access = "token from " + token.source + ", includes private repositories you can see";
     else access = "token from " + token.source + ", another user's account, public repositories only";
 
+    if (*visibility != VisibilityFilter::All) access += "; showing " + visibilityNote(*visibility);
     out << std::format("GitHub {} {} ({})\n\n", kind, list.login, access);
     if (shown.empty()) {
         out << "No repositories" << (list.repos.empty() ? "." : " match the filters.") << "\n";
@@ -556,6 +648,7 @@ struct SyncCommon {
     std::optional<std::string> dir;
     std::optional<std::string> report;
     bool noReport = false;
+    std::optional<std::string> visibility;  // --visibility
     GitHubOptions gh;
     std::vector<std::string> positionals;
 };
@@ -565,7 +658,8 @@ std::expected<SyncCommon, UsageError> readSyncCommon(Args& a, bool withReport) {
     c.refresh = a.flag("--refresh");
     c.noForks = a.flag("--no-forks");
     c.noArchived = a.flag("--no-archived");
-    for (auto [name, target] : {std::pair{"--from", &c.from}, std::pair{"--dir", &c.dir}}) {
+    for (auto [name, target] : {std::pair{"--from", &c.from}, std::pair{"--dir", &c.dir},
+                                std::pair{"--visibility", &c.visibility}}) {
         auto v = a.option(name);
         if (!v) return std::unexpected(v.error());
         *target = *v;
@@ -592,6 +686,8 @@ std::expected<ListSource, int> loadSource(const SyncCommon& c, const Environment
     ListSource src;
     std::vector<Repo> repos;
     const std::string account = c.positionals.empty() ? std::string{} : c.positionals.front();
+    const auto visibility = visibilityFor(ws, c.visibility);
+    if (!visibility) return std::unexpected(usage(err, visibility.error().message));
     if (c.from) {
         if (!account.empty()) return std::unexpected(usage(err, "give either an account or --from, not both"));
         if (c.refresh) return std::unexpected(usage(err, "--refresh fetches from GitHub; it does not go with --from"));
@@ -617,20 +713,29 @@ std::expected<ListSource, int> loadSource(const SyncCommon& c, const Environment
 
         const fs::path cached = ws ? cacheFile(*ws, who) : fs::path{};
         std::error_code ec;
-        if (ws && !c.refresh && fs::is_regular_file(cached, ec)) {
+        bool useSaved = ws && !c.refresh && fs::is_regular_file(cached, ec);
+        if (useSaved) {
+            if (const auto gap = savedListGap(readSavedListInfo(cached), *visibility)) {
+                err << "gitz: the saved list " << pathToUtf8(cached) << " " << *gap << "; fetching it again for visibility "
+                    << visibilityName(*visibility) << "\n";
+                useSaved = false;
+            }
+        }
+        if (useSaved) {
             auto loaded = loadRepoList(cached);
             if (!loaded) return std::unexpected(fail(err, loaded.error() + " (run with --refresh to fetch it again)"));
             repos = std::move(loaded->repos);
             src.description = pathToUtf8(cached);
             src.kind = "saved list";
         } else {
-            auto fetched = fetchFromGitHub(env, ws, who, c.gh);
+            auto fetched = fetchFromGitHub(env, ws, who, c.gh, *visibility);
             if (!fetched) return std::unexpected(fail(err, fetched.error()));
             repos = fetched->list.repos;
             src.description = "GitHub " + fetched->list.login;
             src.kind = "fetched " + nowUtcIso8601();
             if (ws) {
-                auto file = saveCache(*ws, fetched->list, repos);
+                // The whole list is saved; the filters apply when it is used.
+                auto file = saveCache(*ws, fetched->list, repos, VisibilityFilter::All);
                 if (!file) return std::unexpected(fail(err, file.error()));
                 src.description = pathToUtf8(*file);
                 src.kind = "just fetched from GitHub";
@@ -638,9 +743,17 @@ std::expected<ListSource, int> loadSource(const SyncCommon& c, const Environment
         }
     }
     const std::size_t before = repos.size();
+    std::size_t unknownVisibility = 0;
     for (Repo& r : repos) {
         if ((c.noForks && r.fork) || (c.noArchived && r.archived)) continue;
+        const auto match = matchesVisibility(r, *visibility);
+        if (!match) ++unknownVisibility;
+        else if (!*match) continue;
         src.repos.push_back(std::move(r));
+    }
+    if (unknownVisibility) {
+        err << "gitz: warning: " << unknownVisibility << " entries of the list are plain URLs without public or "
+            << "private, so visibility " << visibilityName(*visibility) << " cannot sort them; they are kept\n";
     }
     src.description += std::format(" ({}, {} entries", src.kind, src.repos.size());
     if (src.repos.size() != before) src.description += std::format(", {} hidden by filters", before - src.repos.size());
@@ -755,7 +868,8 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     auto pos = a.positionals(1);
     if (!pos) return usage(err, pos.error().message);
     common->positionals = *pos;
-    if (all && (common->from || !pos->empty() || common->refresh || common->noForks || common->noArchived)) {
+    if (all && (common->from || !pos->empty() || common->refresh || common->noForks || common->noArchived ||
+                common->visibility)) {
         return usage(err, "--all pulls every repository found in the folder; it takes no account, --from, "
                           "--refresh or filters");
     }
@@ -802,6 +916,10 @@ int cmdPull(std::span<const std::string> rest, const Environment& env, const fs:
     const std::string jobsText =
         options.jobs > 1 ? std::format("{} at a time", options.jobs) : std::string{"1 at a time"};
     if (all) {
+        if (ws && parseVisibility(ws->config.visibility).value_or(VisibilityFilter::All) != VisibilityFilter::All) {
+            err << "gitz: note: --all pulls every git repository in the folder; the visibility setting ("
+                << ws->config.visibility << ") does not apply\n";
+        }
         info.header.push_back({"Source list", "every git repository under the folder (--all)"});
         info.header.push_back({"Target directory", pathToUtf8(*dir)});
         info.header.push_back({"Jobs", jobsText});
@@ -934,12 +1052,13 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
         const char* name;
         std::string* value;
     };
-    const std::array<Key, 6> keys{{{"name", &c.name},
+    const std::array<Key, 7> keys{{{"name", &c.name},
                                    {"owner", &c.defaultOwner},
                                    {"repos-dir", &c.reposDir},
                                    {"api-url", &c.githubApiUrl},
                                    {"affiliation", &c.affiliation},
-                                   {"protocol", &c.cloneProtocol}}};
+                                   {"protocol", &c.cloneProtocol},
+                                   {"visibility", &c.visibility}}};
     if (pos->empty()) {
         out << "Workspace: " << pathToUtf8(ws.root) << "\n";
         for (const auto& k : keys) out << std::format("  {:<12} {}\n", k.name, k.value->empty() ? "(not set)" : *k.value);
@@ -962,7 +1081,7 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
     auto it = std::ranges::find_if(keys, [&](const Key& k) { return key == k.name; });
     if (it == keys.end()) {
         return usage(err, "unknown setting '" + key +
-                              "' (name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs)");
+                              "' (name, owner, repos-dir, api-url, affiliation, protocol, pull-jobs, visibility)");
     }
     if (pos->size() == 1) {
         out << *it->value << "\n";
@@ -984,6 +1103,11 @@ int cmdConfig(std::span<const std::string> rest, const Environment& env, const f
         auto p = parseProtocol(value);
         if (!p) return usage(err, "protocol must be ssh or https");
         value = protocolName(*p);
+    }
+    if (key == "visibility") {
+        auto v = parseVisibility(value);
+        if (!v) return usage(err, "visibility must be all, public or private");
+        value = visibilityName(*v);
     }
     if ((key == "name" || key == "repos-dir") && value.empty()) return usage(err, key + " cannot be empty");
     *it->value = value;

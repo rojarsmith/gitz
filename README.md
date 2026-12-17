@@ -212,6 +212,7 @@ Options:
 | `--json` | Print a JSON array (with clone_url, ssh_url, default branch, and more) for other tools |
 | `--no-forks` | Hide forks |
 | `--no-archived` | Hide archived repositories |
+| `--visibility all\|public\|private` | Only public or only private repositories (section 3.3.1). Default: the workspace's `visibility`, or `all` |
 | `--save` | Also save the list to the workspace as `.gitz\cache\<account>.json`; clone, pull and check use it |
 | `--export FILE` | Also write the list as `public\|private URL` lines |
 | `--protocol ssh\|https` | Which URL `--export` writes (default: the workspace's `protocol`, or ssh) |
@@ -230,9 +231,34 @@ gitz config protocol https       # clone with https URLs instead of ssh
 gitz config affiliation owner,collaborator
 gitz config owner my-org
 gitz config pull-jobs 8          # gitz pull updates 8 repositories at the same time
+gitz config visibility private   # work with private repositories only
 ```
 
-Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-jobs` (1 to 12, default 1; see section 3.6). The token is not a setting: it is only read from the environment, never from a file (section 3.10).
+Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-jobs` (1 to 12, default 1; see section 3.6), `visibility` (`all`, `public` or `private`, default `all`; see section 3.3.1). The token is not a setting: it is only read from the environment, never from a file (section 3.10).
+
+#### 3.3.1 Only public or only private repositories
+
+The `visibility` setting chooses which repositories of the account gitz works with. `list`, `clone`, `pull` and `check` all follow it.
+
+| Value | Repositories |
+| --- | --- |
+| `all` (default) | Public and private, as far as the token lets gitz see them. Without a token that means public only, as before this setting existed |
+| `public` | Public only. Works without a token |
+| `private` | Private only. Needs a token (section 3.10) |
+
+```powershell
+gitz config visibility private      # this workspace: private repositories only
+gitz list                           # lists the private ones
+gitz clone --visibility public      # this time only: the public ones
+gitz config visibility all          # back to everything
+```
+
+- `--visibility all|public|private` on `list`, `clone`, `pull` and `check` overrides the setting for one command.
+- `private` never quietly falls back to public: without a token, or for another user's account (GitHub shows only the public repositories of other users), gitz stops with an error. Organizations work when the token can see their private repositories.
+- On GitHub Enterprise, `internal` repositories count as private.
+- Lists that `clone`, `pull` and `check` fetch from GitHub are saved whole, and the setting is applied when the list is used, so changing it needs no `--refresh`. `gitz list --save` saves only what it shows. When a saved list does not hold what the setting asks for (for example it was saved with `public`, or fetched without a token and the setting is `private`), gitz fetches it again and says so.
+- In a `--from` file, plain URL lines have no public or private mark; they are kept whatever the setting, with a warning.
+- `check` reports clones that the setting leaves out as EXTRA, the same as for `--no-forks`. `pull --all` ignores the setting, because it pulls every repository in the folder.
 
 ### 3.4 Where clone, pull and check get the list
 
@@ -247,7 +273,7 @@ Keys: `name`, `owner`, `repos-dir`, `api-url`, `affiliation`, `protocol`, `pull-
 
 The repositories go into the workspace's repos folder, or into `--dir DIR`. Outside a workspace, `--dir` is required. Each repository's folder is its name (`repos\<name>`). Names that are not safe as folder names, and a second repository with the same name, are skipped and reported as SKIPPED.
 
-`--no-forks` and `--no-archived` filter the list the same way as for `gitz list`.
+`--no-forks`, `--no-archived` and `--visibility` (or the `visibility` setting, section 3.3.1) filter the list the same way as for `gitz list`.
 
 ### 3.5 Clone everything
 
@@ -363,6 +389,7 @@ Without a token, only public repositories are visible, and GitHub allows 60 requ
 
 - Listing your own account **includes your private repositories**.
 - Listing an organization includes the private repositories you can see.
+- The `visibility` setting can then be `private` (section 3.3.1).
 - The limit rises to 5000 requests per hour.
 
 gitz reads `GITZ_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`, in that order, and uses the first one that is set. The token is never written to any file.

@@ -49,6 +49,18 @@ const char* protocolName(CloneProtocol p);
 // The URL to clone: the requested protocol when the list has it, else the other.
 std::string cloneUrlFor(const Repo& repo, CloneProtocol protocol);
 
+// Which repositories of an account gitz works with (setting `visibility`,
+// option --visibility). "internal" repositories (GitHub Enterprise) count as
+// private: they are not public.
+enum class VisibilityFilter { All, Public, Private };
+
+std::optional<VisibilityFilter> parseVisibility(const std::string& text);  // "all" / "public" / "private"
+const char* visibilityName(VisibilityFilter v);
+
+// True / false when the repository's visibility is known; std::nullopt for
+// entries of a text list given as a plain URL, whose visibility is unknown.
+std::optional<bool> matchesVisibility(const Repo& repo, VisibilityFilter filter);
+
 struct LoadedRepoList {
     std::vector<Repo> repos;
     std::vector<std::string> warnings;  // lines that were skipped, and why

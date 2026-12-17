@@ -4,6 +4,10 @@ Work planned for coming versions. Nothing here is released yet; what each releas
 
 ## Next version (after 1.1.0)
 
+### Done on main: choose public, private or both with the `visibility` setting
+
+A workspace setting `visibility` (`all`, `public` or `private`; default `all`, which keeps the old behaviour) and a `--visibility` option on `list`, `clone`, `pull` and `check`. `private` stops with an error when there is no token or the account is another user's, instead of returning public repositories. Saved lists record the visibility they were saved with, and gitz fetches again when a saved list does not hold what the setting asks for. Details in README section 3.3.1.
+
 ### Take the GitHub token from the gh CLI: `token-source` setting
 
 Today gitz reads a token only from `GITZ_GITHUB_TOKEN`, `GITHUB_TOKEN` or `GH_TOKEN`. Someone signed in with `gh` still gets a list of public repositories only, unless they first run `$env:GH_TOKEN = gh auth token` (or `export GH_TOKEN=$(gh auth token)`) in that window.
@@ -26,3 +30,5 @@ Details:
 `gitz list --save`, `--refresh` on `clone`, `pull` and `check`, and any fetch after the saved list was deleted write `.gitz/cache/<account>.json` without asking. When that fetch has no token, the new list holds public repositories only, and the private ones quietly drop out: `pull` stops updating them and `check` reports them as EXTRA.
 
 Plan: when the saved list has `"includes_private": true` and the new fetch does not include private repositories, gitz stops and says why. `--force` replaces the list anyway. This is fixed behaviour, not a setting.
+
+With the `visibility` setting: a list saved with `visibility` `public` (in the cache file's `"visibility"` field) has `"includes_private": false` on purpose. The guard must not stop that save, so it only applies when the new list was asked for with `all` or `private`. `private` already stops before saving when there is no token.

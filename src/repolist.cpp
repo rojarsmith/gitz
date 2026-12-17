@@ -134,6 +134,33 @@ LoadedRepoList parseTextList(const std::string& text) {
 
 }  // namespace
 
+std::optional<VisibilityFilter> parseVisibility(const std::string& text) {
+    const std::string t = toLower(text);
+    if (t == "all") return VisibilityFilter::All;
+    if (t == "public") return VisibilityFilter::Public;
+    if (t == "private") return VisibilityFilter::Private;
+    return std::nullopt;
+}
+
+const char* visibilityName(VisibilityFilter v) {
+    switch (v) {
+        case VisibilityFilter::Public: return "public";
+        case VisibilityFilter::Private: return "private";
+        case VisibilityFilter::All: break;
+    }
+    return "all";
+}
+
+std::optional<bool> matchesVisibility(const Repo& repo, VisibilityFilter filter) {
+    if (filter == VisibilityFilter::All) return true;
+    bool isPublic = false;
+    if (repo.visibility == "public") isPublic = true;
+    else if (repo.visibility == "private" || repo.visibility == "internal") isPublic = false;
+    else if (repo.visibility.empty()) return std::nullopt;
+    else isPublic = !repo.isPrivate;
+    return isPublic == (filter == VisibilityFilter::Public);
+}
+
 std::expected<LoadedRepoList, std::string> parseRepoList(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
     if (first != std::string::npos && (text[first] == '{' || text[first] == '[')) return parseJsonList(text);
